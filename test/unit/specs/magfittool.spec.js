@@ -1,6 +1,7 @@
 import Vue from 'vue'
 import { ParamSeeker } from '../../../src/tools/paramseeker'
-import { applyCalibration, identityCalibration } from '../../../src/tools/magfit'
+import { applyCalibration, expectedFromYaw, identityCalibration, rotationMatrix } from '../../../src/tools/magfit'
+import { earthFieldNED } from '../../../src/mavextra/earthfield'
 
 global._COMMIT_ = 'test'
 global._BUILDDATE_ = 'test'
@@ -107,5 +108,67 @@ describe('MagFitTool existing calibration removal', () => {
         const vm = makeTool()
         expect(vm.compassInputs[0].motorRemoved).toBe(true)
         expectRaw(vm.compassInputs[0].raw)
+    })
+})
+
+describe('MagFitTool orientation check', () => {
+    test('warns about a wrong external compass orientation and skips internal compasses', () => {
+        const lat = 48.43
+        const lon = -123.37
+        const n = 1500
+        const sampleTime = [...Array(n).keys()].map(i => i * 100)
+        let state = 3
+        const random = () => {
+            state = (state * 1664525 + 1013904223) % 4294967296
+            return state / 4294967296 * 2 - 1
+        }
+        const roll = sampleTime.map(() => random() * Math.PI / 3)
+        const pitch = sampleTime.map(() => random() * Math.PI / 3)
+        const yaw = sampleTime.map(() => random() * Math.PI)
+        const body = expectedFromYaw(earthFieldNED(lat, lon), roll, pitch, yaw)
+        // compass 2 is mounted Roll180 (sensor = Roll180 body) but logged as
+        // Pitch180, the firmware rotates it into the body frame with that
+        const toSensor = rotationMatrix(8)
+        const toBody = rotationMatrix(12)
+        const wrong = { x: [], y: [], z: [] }
+        for (let i = 0; i < n; i++) {
+            const v = [body.x[i], body.y[i], body.z[i]]
+            const sensor = [0, 1, 2].map(k => toSensor[0][k] * v[0] + toSensor[1][k] * v[1] + toSensor[2][k] * v[2])
+            const logged = toBody.map(row => row[0] * sensor[0] + row[1] * sensor[1] + row[2] * sensor[2])
+            wrong.x.push(logged[0] + 3 * random())
+            wrong.y.push(logged[1] + 3 * random())
+            wrong.z.push(logged[2] + 3 * random())
+        }
+        store.logType = 'tlog'
+        store.params = new ParamSeeker([
+            [0, 'COMPASS_ORIENT', 8], [0, 'COMPASS_EXTERNAL', 0],
+            [0, 'COMPASS_ORIENT2', 12], [0, 'COMPASS_EXTERN2', 1],
+            [0, 'AHRS_ORIENTATION', 0]
+        ])
+        store.trajectories = { GLOBAL_POSITION_INT: { trajectory: [[lon, lat, 0]] } }
+        /* eslint-disable camelcase */
+        store.messages = {
+            RAW_IMU: { time_boot_ms: sampleTime, xmag: body.x, ymag: body.y, zmag: body.z },
+            SCALED_IMU2: { time_boot_ms: sampleTime, xmag: wrong.x, ymag: wrong.y, zmag: wrong.z },
+            ATTITUDE: { time_boot_ms: sampleTime, roll, pitch, yaw }
+        }
+        /* eslint-enable camelcase */
+        // runFit() adds the fitted field as a message for plotting
+        store.messageTypes = {}
+        Vue.prototype.$eventHub = new Vue()
+        const vm = makeTool()
+        expect(vm.orientationLabel(0)).toBe('board 0:None')
+        expect(vm.orientationLabel(1)).toBe('12:Pitch180')
+        expect(vm.orientationWarnings).toEqual([])
+        vm.runFit(0)
+        vm.runFit(1)
+        expect(vm.orientationChecks[0].checked).toBe(false)
+        expect(vm.orientationTitle(0)).toMatch(/Internal compass.*AHRS_ORIENTATION.*COMPASS_ORIENT is not used/)
+        expect(vm.orientationSuggestion(1)).toBe(8)
+        expect(vm.orientationWarnings.length).toBe(1)
+        expect(vm.orientationWarnings[0]).toMatch(new RegExp('^Compass 2 possible incorrect orientation: ' +
+            '12:Pitch180, should be 8:Roll180\\? \\(cost ratio [^,]+, offsets fit error \\d+ → \\d mGauss\\)\\. ' +
+            'Suggested COMPASS_ORIENT2 8,'))
+        store.trajectories = {}
     })
 })

@@ -4,6 +4,8 @@ import {
     binWeights,
     bodyFrameField,
     calibrationError,
+    CHECKED_ROTATIONS,
+    checkOrientation,
     declinationOf,
     expectedFromYaw,
     fieldBins,
@@ -18,6 +20,9 @@ import {
     NUM_BINS,
     rangeViolations,
     removeCalibration,
+    rotationMatrix,
+    rotationName,
+    ROTATIONS,
     solveLeastSquares,
     strideIndices,
     weightedRms
@@ -680,5 +685,126 @@ describe('binning with compass yaw', () => {
         expect(fit.ok).toBe(true)
         expect(fit.coverage).toBe(binWeights(trueBins).coverage)
         expectClose(fit.cal.offsets, cal.offsets, 1)
+    })
+})
+
+// Raw (calibration removed) field of an external compass mounted with
+// trueRotation, as the firmware gives it with COMPASS_ORIENTx loggedRotation
+function orientedFlight (trueRotation, loggedRotation, options = {}) {
+    const cal = { ...identityCalibration(), offsets: [60, -40, 90] }
+    const flight = syntheticFlight(cal, { n: 600, noise: 2, ...options })
+    const toSensor = rotationMatrix(trueRotation)
+    const toBody = rotationMatrix(loggedRotation)
+    const raw = { x: [], y: [], z: [] }
+    for (let i = 0; i < flight.raw.x.length; i++) {
+        const body = [flight.raw.x[i], flight.raw.y[i], flight.raw.z[i]]
+        const sensor = [0, 1, 2].map(k =>
+            toSensor[0][k] * body[0] + toSensor[1][k] * body[1] + toSensor[2][k] * body[2])
+        const logged = toBody.map(row => row[0] * sensor[0] + row[1] * sensor[1] + row[2] * sensor[2])
+        raw.x.push(logged[0])
+        raw.y.push(logged[1])
+        raw.z.push(logged[2])
+    }
+    return { ...flight, raw }
+}
+
+describe('orientation', () => {
+    test('rotation matrices match the firmware', () => {
+        // Vector3::rotate() of (1, 2, 3)
+        const expected = {
+            2: [-2, 1, 3],
+            8: [1, -2, -3],
+            12: [-1, 2, -3],
+            18: [3, 1, 2],
+            28: [2, -3, -1],
+            36: [3, -1, -2],
+            37: [-3, -1, 2],
+            38: [-1.874747, -3.231348, -0.209075],
+            40: [-0.707107, -3, 2.12132]
+        }
+        for (const [rotation, v] of Object.entries(expected)) {
+            const m = rotationMatrix(Number(rotation))
+            expectClose(m.map(row => row[0] + 2 * row[1] + 3 * row[2]), v, 1e-5)
+        }
+        for (const rotation of Object.keys(ROTATIONS)) {
+            const m = rotationMatrix(Number(rotation))
+            for (let i = 0; i < 3; i++) {
+                for (let j = 0; j < 3; j++) {
+                    const dot = m[0][i] * m[0][j] + m[1][i] * m[1][j] + m[2][i] * m[2][j]
+                    expect(Math.abs(dot - (i === j ? 1 : 0))).toBeLessThan(1e-6)
+                }
+            }
+        }
+        expectClose(rotationMatrix(26).flat(), rotationMatrix(14).flat(), 1e-12)
+        expectClose(rotationMatrix(27).flat(), rotationMatrix(10).flat(), 1e-12)
+        // the checked rotations are the distinct right angle ones
+        const keys = CHECKED_ROTATIONS.map(rotation => rotationMatrix(rotation).flat().map(Math.round))
+        expect(new Set(keys.map(String)).size).toBe(24)
+        CHECKED_ROTATIONS.forEach((rotation, k) => {
+            expectClose(rotationMatrix(rotation).flat(), keys[k], 1e-12)
+        })
+        expect(rotationName(12)).toBe('12:Pitch180')
+        expect(rotationName(101)).toBe('101:Custom 1')
+        expect(rotationMatrix(101)).toBe(null)
+    })
+
+    describe.each(['att', 'mag'])('yaw source %s', (yawSource) => {
+        test.each([[8, 12], [0, 2], [16, 24], [12, 37]])('finds %s logged as %s', (trueRotation, loggedRotation) => {
+            const flight = orientedFlight(trueRotation, loggedRotation)
+            const check = checkOrientation({
+                ...flight, earthField: EARTH_FIELD, yawSource, orientation: loggedRotation, external: true
+            })
+            expect(check.checked).toBe(true)
+            expect(check.correct).toBe(false)
+            expect(check.suggestion).toBe(trueRotation)
+            expect(check.costRatio).toBeGreaterThan(2)
+            expect(check.results[0].rmsError).toBeLessThan(5)
+            expect(check.loggedRmsError).toBeGreaterThan(100)
+            expectClose(check.results[0].cal.offsets, [60, -40, 90], 1)
+        })
+
+        test.each([0, 8, 12, 25, 42])('no false positive for a correct orientation %s', (rotation) => {
+            const flight = orientedFlight(rotation, rotation)
+            const check = checkOrientation({
+                ...flight, earthField: EARTH_FIELD, yawSource, orientation: rotation, external: true
+            })
+            expect(check.checked).toBe(true)
+            expect(check.correct).toBe(true)
+            expect(check.suggestion).toBe(null)
+            expect(check.costRatio).toBeGreaterThan(2)
+            expect(check.loggedRmsError).toBeLessThan(5)
+        })
+    })
+
+    test('a duplicate rotation is not reported as wrong', () => {
+        // 26 is the same rotation as 14
+        const flight = orientedFlight(14, 26)
+        const check = checkOrientation({ ...flight, earthField: EARTH_FIELD, orientation: 26, external: true })
+        expect(check.correct).toBe(true)
+        expect(check.suggestion).toBe(null)
+    })
+
+    test('level flight with compass yaw does not suggest a rotation about the vertical', () => {
+        // Pitch180 is Roll180 then Yaw180: without tilt the compass heading
+        // follows the yaw error so the two fit the same
+        const flight = orientedFlight(8, 12, { maxTilt: 0 })
+        const options = { ...flight, earthField: EARTH_FIELD, orientation: 12, external: true }
+        const mag = checkOrientation({ ...options, yawSource: 'mag' })
+        expect(mag.checked).toBe(true)
+        expect(mag.costRatio).toBeLessThan(2)
+        expect(mag.suggestion).toBe(null)
+        // but the attitude yaw can tell them apart
+        expect(checkOrientation({ ...options, yawSource: 'att' }).suggestion).toBe(8)
+    })
+
+    test('internal compasses and custom rotations are not checked', () => {
+        const flight = orientedFlight(8, 12)
+        const options = { ...flight, earthField: EARTH_FIELD }
+        const internal = checkOrientation({ ...options, orientation: 12, external: false })
+        expect(internal.checked).toBe(false)
+        expect(internal.message).toMatch(/Internal.*AHRS_ORIENTATION/)
+        const custom = checkOrientation({ ...options, orientation: 101, external: true })
+        expect(custom.checked).toBe(false)
+        expect(custom.message).toMatch(/101:Custom 1/)
     })
 })

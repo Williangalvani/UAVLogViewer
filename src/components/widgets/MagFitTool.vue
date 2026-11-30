@@ -84,6 +84,8 @@ Attitude: logged EKF yaw, which was itself estimated using the compass.">
                       <th>ofsy</th>
                       <th>ofsz</th>
                       <th>scale</th>
+                      <th title="Sensor rotation: COMPASS_ORIENTx for an external compass, an internal compass is
+rotated with the board by AHRS_ORIENTATION. External compass orientations are checked when fitting.">orient</th>
                       <th title="Fraction of all vehicle orientations (including upside down) present in the log,
 greater than 30% is good and is needed to fit iron. Samples are weighted so every orientation counts the
 same.">coverage</th>
@@ -99,6 +101,8 @@ weighted by orientation">
                     <td>{{ params.offsets[1].toFixed(1) }}</td>
                     <td>{{ params.offsets[2].toFixed(1) }}</td>
                     <td>{{ formatScale(params.scale) }}</td>
+                    <td :class="{ 'out-of-range': orientationSuggestion(index) !== null }"
+                        :title="orientationTitle(index)">{{ orientationLabel(index) }}</td>
                     <td>{{ formatCoverage(compassCoverage[index]) }}</td>
                     <td>{{ formatError(preErrors[index]) }}</td>
                     <td class="actions">
@@ -119,6 +123,9 @@ weighted by orientation">
               </table>
               <i v-else class="fas fa-spinner fa-spin">
               </i>
+              <ul class="notes warnings" v-if="orientationWarnings.length">
+                <li v-for="warning in orientationWarnings" :key="warning">{{ warning }}</li>
+              </ul>
               <ul class="notes" v-if="calibrationNotes.length">
                 <li v-for="note in calibrationNotes" :key="note">{{ note }}</li>
               </ul>
@@ -233,10 +240,12 @@ import {
     applyCalibration,
     binWeights,
     calibrationError,
+    checkOrientation,
     fieldBins,
     fitCalibration,
     interpolate,
     removeCalibration,
+    rotationName,
     scaleValid,
     weightedRms
 } from '../../tools/magfit'
@@ -289,6 +298,7 @@ export default {
             fitMotor: false,
             yawSource: 'mag',
             fits: [],
+            orientationChecks: [],
             residualInstance: null,
             processing: false,
             processingInstance: null,
@@ -314,6 +324,13 @@ export default {
         downloadParams () {
             const lines = []
             const warnings = this.validIndices.flatMap(index => this.convergenceWarning(index) || [])
+            for (const index of this.validIndices) {
+                const suggestion = this.orientationSuggestion(index)
+                if (suggestion !== null) {
+                    warnings.push(`Compass ${index + 1} orientation looks wrong (should it be ` +
+                        `${rotationName(suggestion)}?), its fit is for the logged orientation`)
+                }
+            }
             for (const index of this.fittedIndices) {
                 if (!this.fits[index].valid) {
                     warnings.push(`Compass ${index + 1} is not included, its fit is invalid`)
@@ -717,6 +734,97 @@ export default {
                 this.addFittedMessage(instance, result.cal)
                 this.residualInstance = instance
             }
+            const check = this.orientationChecks[instance]
+            if (!check || check.yawSource !== this.yawSource || check.earthField !== this.earthField) {
+                this.runOrientationCheck(instance)
+            }
+        },
+        orientationParams (compassNumber) {
+            // COMPASS_ORIENTx and COMPASS_EXTERNx (EXTERNAL for the first compass),
+            // null if not in the log
+            const orientationName = this.paramName('ORIENT', compassNumber)
+            const externalName = this.newParamFormat || compassNumber === 1
+                ? this.paramName('EXTERNAL', compassNumber)
+                : `COMPASS_EXTERN${compassNumber}`
+            const orientation = this.parameters[orientationName]
+            const external = this.parameters[externalName]
+            if (!Number.isFinite(orientation) || !Number.isFinite(external)) {
+                return null
+            }
+            return { orientationName, orientation: Math.round(orientation), external: external !== 0 }
+        },
+        runOrientationCheck (instance) {
+            // like WebTools, checked when fitting
+            const input = this.compassInputs[instance]
+            const params = this.orientationParams(instance + 1)
+            let result
+            if (!params) {
+                result = { checked: false, message: 'no COMPASS_ORIENT or COMPASS_EXTERN params in the log' }
+            } else if (this.state.params.changedDuringLog(params.orientationName)) {
+                result = { checked: false, message: `${params.orientationName} changed during the log` }
+            } else if (!input || input.error) {
+                result = { checked: false, message: input ? input.error : 'No compass data' }
+            } else {
+                result = checkOrientation({
+                    raw: input.raw,
+                    roll: input.roll,
+                    pitch: input.pitch,
+                    yaw: input.yaw,
+                    earthField: this.earthField,
+                    yawSource: this.yawSource,
+                    orientation: params.orientation,
+                    external: params.external,
+                    // cost ratios don't need a fully converged fit for every rotation
+                    tolerance: 1e-6
+                })
+            }
+            this.$set(this.orientationChecks, instance, Object.freeze({
+                ...result,
+                params,
+                yawSource: this.yawSource,
+                earthField: this.earthField
+            }))
+        },
+        orientationSuggestion (index) {
+            const check = this.orientationChecks[index]
+            return check && check.checked ? check.suggestion : null
+        },
+        orientationLabel (index) {
+            const params = this.orientationParams(index + 1)
+            if (!params) {
+                return '--'
+            }
+            if (!params.external) {
+                return `board ${rotationName(Math.round(this.parameters.AHRS_ORIENTATION || 0))}`
+            }
+            return rotationName(params.orientation)
+        },
+        orientationTitle (index) {
+            const params = this.orientationParams(index + 1)
+            if (!params) {
+                return 'No COMPASS_ORIENT or COMPASS_EXTERN params in the log'
+            }
+            if (!params.external) {
+                return `Internal compass: rotated with the board by AHRS_ORIENTATION, ${params.orientationName} ` +
+                    'is not used. Not checked.'
+            }
+            let title = `External compass: ${params.orientationName} ${rotationName(params.orientation)}.`
+            const check = this.orientationChecks[index]
+            if (!check) {
+                title += ' Checked when fitting.'
+            } else if (!check.checked) {
+                title += ` Not checked: ${check.message}.`
+            } else if (check.correct) {
+                title += ' Best fit of the right angle rotations, the next best has ' +
+                    `${this.formatCostRatio(check.costRatio)} times the error.`
+            } else {
+                title += ` Best fit is ${rotationName(check.results[0].rotation)}, cost ratio ` +
+                    `${this.formatCostRatio(check.costRatio)}${check.suggestion === null ? ' (not conclusive)' : ''}.`
+            }
+            return title
+        },
+        formatCostRatio (ratio) {
+            return ratio < 1000 ? ratio.toFixed(2) : '> 1000'
         },
         async runFits (instances) {
             // refuse to start a fit while one is running
@@ -1070,6 +1178,23 @@ export default {
                     `${this.fullParamName(violation.name, index + 1)} ${violation.value.toFixed(3)} ` +
                     `outside ${violation.range[0]} to ${violation.range[1]}`)
                 return `Compass ${index + 1}: invalid fit, not used for download: ${reasons.join(', ')}`
+            })
+        },
+        orientationWarnings () {
+            return this.orientationChecks.flatMap((check, index) => {
+                if (!check || !check.checked || check.suggestion === null) {
+                    return []
+                }
+                const name = check.params.orientationName
+                const yawNote = check.yawSource === this.yawSource
+                    ? ''
+                    : `, checked with ${YAW_SOURCES[check.yawSource].toLowerCase()}`
+                return [`Compass ${index + 1} possible incorrect orientation: ${rotationName(check.orientation)}, ` +
+                    `should be ${rotationName(check.suggestion)}? ` +
+                    `(cost ratio ${this.formatCostRatio(check.costRatio)}, ` +
+                    `offsets fit error ${check.loggedRmsError.toFixed(0)} → ` +
+                    `${check.results[0].rmsError.toFixed(0)} mGauss${yawNote}). Suggested ${name} ` +
+                    `${check.suggestion}, then calibrate again: fits here use the logged orientation.`]
             })
         },
         fitWarnings () {

@@ -1133,3 +1133,196 @@ export function rangeViolations (cal) {
     }
     return violations
 }
+
+// ArduPilot sensor rotations (enum Rotation, the COMPASS_ORIENTx and
+// AHRS_ORIENTATION values) as the euler angles [roll, pitch, yaw] in degrees
+// of v' = Rz(yaw) Ry(pitch) Rx(roll) v, which is what Vector3::rotate() does.
+// 38 is not a whole number of degrees so is given as the firmware's matrix.
+// Names are the WebTools ones.
+export const ROTATIONS = {
+    0: { name: 'None', euler: [0, 0, 0] },
+    1: { name: 'Yaw45', euler: [0, 0, 45] },
+    2: { name: 'Yaw90', euler: [0, 0, 90] },
+    3: { name: 'Yaw135', euler: [0, 0, 135] },
+    4: { name: 'Yaw180', euler: [0, 0, 180] },
+    5: { name: 'Yaw225', euler: [0, 0, 225] },
+    6: { name: 'Yaw270', euler: [0, 0, 270] },
+    7: { name: 'Yaw315', euler: [0, 0, 315] },
+    8: { name: 'Roll180', euler: [180, 0, 0] },
+    9: { name: 'Yaw45Roll180', euler: [180, 0, 45] },
+    10: { name: 'Yaw90Roll180', euler: [180, 0, 90] },
+    11: { name: 'Yaw135Roll180', euler: [180, 0, 135] },
+    12: { name: 'Pitch180', euler: [0, 180, 0] },
+    13: { name: 'Yaw225Roll180', euler: [180, 0, 225] },
+    14: { name: 'Yaw270Roll180', euler: [180, 0, 270] },
+    15: { name: 'Yaw315Roll180', euler: [180, 0, 315] },
+    16: { name: 'Roll90', euler: [90, 0, 0] },
+    17: { name: 'Yaw45Roll90', euler: [90, 0, 45] },
+    18: { name: 'Yaw90Roll90', euler: [90, 0, 90] },
+    19: { name: 'Yaw135Roll90', euler: [90, 0, 135] },
+    20: { name: 'Roll270', euler: [270, 0, 0] },
+    21: { name: 'Yaw45Roll270', euler: [270, 0, 45] },
+    22: { name: 'Yaw90Roll270', euler: [270, 0, 90] },
+    23: { name: 'Yaw135Roll270', euler: [270, 0, 135] },
+    24: { name: 'Pitch90', euler: [0, 90, 0] },
+    25: { name: 'Pitch270', euler: [0, 270, 0] },
+    26: { name: 'Yaw90Pitch180', euler: [0, 180, 90] },
+    27: { name: 'Yaw270Pitch180', euler: [0, 180, 270] },
+    28: { name: 'Pitch90Roll90', euler: [90, 90, 0] },
+    29: { name: 'Pitch90Roll180', euler: [180, 90, 0] },
+    30: { name: 'Pitch90Roll270', euler: [270, 90, 0] },
+    31: { name: 'Pitch180Roll90', euler: [90, 180, 0] },
+    32: { name: 'Pitch180Roll270', euler: [270, 180, 0] },
+    33: { name: 'Pitch270Roll90', euler: [90, 270, 0] },
+    34: { name: 'Pitch270Roll180', euler: [180, 270, 0] },
+    35: { name: 'Pitch270Roll270', euler: [270, 270, 0] },
+    36: { name: 'Yaw90Pitch180Roll90', euler: [90, 180, 90] },
+    37: { name: 'Yaw270Roll90', euler: [90, 0, 270] },
+    38: {
+        name: 'Yaw293Pitch68Roll180',
+        matrix: [
+            [0.14303897231223747, 0.36877648650320383, -0.9184463813430871],
+            [-0.3321327777966474, -0.8562894214664188, -0.3955455025629652],
+            [-0.9323238012155122, 0.36162457008209242, 0]
+        ]
+    },
+    39: { name: 'Pitch315', euler: [0, 315, 0] },
+    40: { name: 'Pitch315Roll90', euler: [90, 315, 0] },
+    41: { name: 'Pitch7', euler: [0, 7, 0] },
+    42: { name: 'Roll45', euler: [45, 0, 0] },
+    43: { name: 'Roll315', euler: [315, 0, 0] }
+}
+
+const CUSTOM_ROTATION_NAMES = { 100: 'Custom 4.1 and older', 101: 'Custom 1', 102: 'Custom 2' }
+
+// Rotations that are the same as another, lower numbered one
+const SAME_ROTATION = { 26: 14, 27: 10 }
+
+// The rotations tried by checkOrientation(), the WebTools set: the right angle
+// rotations without the duplicates
+export const CHECKED_ROTATIONS = [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 25,
+    28, 29, 30, 31, 32, 33, 34, 35, 36, 37]
+
+// As WebTools, a rotation is only suggested if the next best fit has more
+// than this times its cost
+export const ORIENTATION_COST_RATIO = 2
+
+export function rotationName (rotation) {
+    const name = rotation in ROTATIONS ? ROTATIONS[rotation].name : CUSTOM_ROTATION_NAMES[rotation] || 'Unknown'
+    return `${rotation}:${name}`
+}
+
+// Rotation matrix of an ArduPilot rotation, null for custom or unknown ones
+export function rotationMatrix (rotation) {
+    const entry = ROTATIONS[rotation]
+    if (!entry) {
+        return null
+    }
+    if (entry.matrix) {
+        return entry.matrix
+    }
+    const r = dcmFromEuler(...entry.euler.map(v => v * Math.PI / 180))
+    return [r.slice(0, 3), r.slice(3, 6), r.slice(6, 9)]
+}
+
+function rotateField (field, m) {
+    const n = field.x.length
+    const out = emptyField(n)
+    for (let i = 0; i < n; i++) {
+        const v = mul3(m, field.x[i], field.y[i], field.z[i])
+        out.x[i] = v[0]
+        out.y[i] = v[1]
+        out.z[i] = v[2]
+    }
+    return out
+}
+
+function transpose3 (m) {
+    return [0, 1, 2].map(i => [0, 1, 2].map(j => m[j][i]))
+}
+
+// Check a compass orientation, like WebTools MAGFit: the raw field is rotated
+// back into the sensor frame, then for each rotation of CHECKED_ROTATIONS
+// (and the logged one) rotated into the body frame and fitted with offsets
+// (with yawSource, on the same samples and weights for all rotations). The
+// rotation with the lowest cost is suggested if it is not the logged one and
+// the next best cost is more than ORIENTATION_COST_RATIO times it.
+//
+// raw is as for fitCalibration(), orientation is the
+// COMPASS_ORIENTx value and external whether the compass is external
+// (COMPASS_EXTERNx not 0). The firmware only rotates external compasses by
+// COMPASS_ORIENTx, internal ones are rotated with the board by
+// AHRS_ORIENTATION (as the IMUs, so the attitude) and are not checked.
+//
+// Returns { checked: false, message } if the orientation can't be checked,
+// otherwise { checked: true, orientation, correct, costRatio, suggestion,
+// loggedRmsError, results } where results are [{ rotation, rmsError, cal }]
+// sorted from the best fit, rmsError being bin weighted as for
+// fitCalibration(), loggedRmsError that of the logged orientation and
+// suggestion the rotation to use, or null.
+export function checkOrientation ({
+    raw, roll, pitch, yaw, earthField, yawSource = 'mag', orientation, external,
+    maxSamples = 2000, maxIterations = 100, tolerance = 1e-9
+}) {
+    const skip = message => ({ checked: false, message })
+    if (!external) {
+        return skip('Internal compass, rotated with the board by AHRS_ORIENTATION')
+    }
+    const logged = rotationMatrix(orientation)
+    if (logged === null) {
+        return skip(`Can't check rotation ${rotationName(orientation)}`)
+    }
+    if (yawSource === 'att' && !yaw) {
+        return skip('No attitude yaw data')
+    }
+    if (!earthField || !earthField.every(Number.isFinite) || Math.hypot(...earthField) === 0) {
+        return skip('Invalid earth field, check the location')
+    }
+    const selection = selectFitSamples({ raw, roll, pitch, yaw, earthField, yawSource, maxSamples })
+    const blocker = fitBlocker(selection, 'offsets', false)
+    if (blocker !== null) {
+        return skip(blocker)
+    }
+    const sensor = rotateField(subsetField(raw, selection.indices), transpose3(logged))
+    const sel = { indices: [...selection.indices.keys()], weights: selection.weights }
+    const rollSel = subset(roll, selection.indices)
+    const pitchSel = subset(pitch, selection.indices)
+    const yawSel = yaw ? subset(yaw, selection.indices) : null
+    const loggedSame = orientation in SAME_ROTATION ? SAME_ROTATION[orientation] : orientation
+    const candidates = CHECKED_ROTATIONS.includes(loggedSame) ? CHECKED_ROTATIONS : [...CHECKED_ROTATIONS, loggedSame]
+    const results = []
+    for (const rotation of candidates) {
+        const fit = fitSelected({
+            raw: rotateField(sensor, rotationMatrix(rotation)),
+            roll: rollSel,
+            pitch: pitchSel,
+            yaw: yawSel,
+            earthField,
+            selection: sel,
+            fitType: 'offsets',
+            fitMotor: false,
+            yawSource,
+            maxIterations,
+            tolerance
+        })
+        if (!fit.error) {
+            results.push({ rotation, cost: fit.cost, rmsError: Math.sqrt(fit.cost / sel.indices.length), cal: fit.cal })
+        }
+    }
+    if (results.length < 2) {
+        return skip('Fit failed for the rotations')
+    }
+    results.sort((a, b) => a.cost - b.cost)
+    const correct = results[0].rotation === loggedSame
+    const costRatio = results[1].cost / results[0].cost
+    const loggedResult = results.find(result => result.rotation === loggedSame)
+    return {
+        checked: true,
+        orientation,
+        correct,
+        costRatio,
+        suggestion: !correct && costRatio > ORIENTATION_COST_RATIO ? results[0].rotation : null,
+        loggedRmsError: loggedResult ? loggedResult.rmsError : NaN,
+        results: results.map(({ rotation, rmsError, cal }) => ({ rotation, rmsError, cal }))
+    }
+}
