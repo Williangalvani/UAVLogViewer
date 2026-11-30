@@ -9,6 +9,7 @@ import {
     fieldBins,
     fieldExcitation,
     fitCalibration,
+    fitSuitability,
     identityCalibration,
     interpolate,
     magHeading,
@@ -515,6 +516,80 @@ describe('fitCalibration', () => {
         expect(result.valid).toBe(true)
         expect(Math.abs(result.cal.scale - 0.9)).toBeLessThan(1e-4)
         expectClose(result.cal.diagonals, [1, 1, 1], 1e-4)
+    })
+})
+
+describe('fitSuitability', () => {
+    // fitSuitability must allow exactly the fits fitCalibration gets past its checks for
+    function expectAgreesWithFit (flight, suitability) {
+        for (const fitType of ['offsets', 'scale', 'iron']) {
+            const fit = fitCalibration({ ...flight, earthField: EARTH_FIELD, fitType })
+            const blocker = suitability.blockers[fitType]
+            if (blocker === null) {
+                expect(fit.ok).toBe(true)
+                expect(fit.coverage).toBeCloseTo(suitability.coverage, 12)
+                expect(fit.excitation).toBeCloseTo(suitability.excitation, 12)
+            } else {
+                expect(fit.ok).toBe(false)
+                expect(fit.message).toBe(blocker)
+            }
+        }
+        const motorFit = fitCalibration({ ...flight, earthField: EARTH_FIELD, fitMotor: true })
+        if (suitability.motorBlocker === null) {
+            expect(motorFit.ok).toBe(true)
+        } else {
+            expect(motorFit.ok).toBe(false)
+            expect(motorFit.message).toBe(suitability.motorBlocker)
+        }
+    }
+
+    test('allows every fit on a varied flight', () => {
+        const flight = syntheticFlight(TRUE_CAL, { noise: 3 })
+        const suitability = fitSuitability({ ...flight, earthField: EARTH_FIELD })
+        expect(suitability.numSamples).toBe(1500)
+        expect(suitability.coverage).toBeGreaterThan(MIN_IRON_COVERAGE)
+        expect(suitability.excitation).toBeGreaterThan(MIN_IRON_EXCITATION)
+        expect(suitability.blockers).toEqual({ offsets: null, scale: null, iron: null })
+        expect(suitability.currentRange).toBeGreaterThan(20)
+        expect(suitability.motorBlocker).toBeNull()
+        expectAgreesWithFit(flight, suitability)
+    })
+
+    test('blocks iron on low tilt and with low coverage like fitCalibration', () => {
+        const cal = { ...identityCalibration(), offsets: [120, -85, 240] }
+        const lowTilt = syntheticFlight(cal, { noise: 3, seed: 5, maxTilt: 7 })
+        const lowTiltSuitability = fitSuitability({ ...lowTilt, earthField: EARTH_FIELD })
+        expect(lowTiltSuitability.blockers.iron).toMatch(/attitude variation/)
+        expectAgreesWithFit(lowTilt, lowTiltSuitability)
+
+        const lowCoverage = syntheticFlight(cal, { noise: 3, seed: 3, maxTilt: 30, maxYaw: 60 })
+        const lowCoverageSuitability = fitSuitability({ ...lowCoverage, earthField: EARTH_FIELD })
+        expect(lowCoverageSuitability.blockers.iron).toMatch(/attitude coverage/)
+        expect(lowCoverageSuitability.blockers.offsets).toBeNull()
+        expectAgreesWithFit(lowCoverage, lowCoverageSuitability)
+    })
+
+    test('motor compensation needs current that varies', () => {
+        const flight = syntheticFlight(TRUE_CAL)
+        const noCurrent = fitSuitability({ ...flight, current: null, earthField: EARTH_FIELD })
+        expect(noCurrent.motorBlocker).toMatch(/No battery current/)
+        expect(noCurrent.blockers.offsets).toBeNull()
+        const steady = { ...flight, current: flight.current.map(() => 10) }
+        const steadySuitability = fitSuitability({ ...steady, earthField: EARTH_FIELD })
+        expect(steadySuitability.currentRange).toBe(0)
+        expect(steadySuitability.motorBlocker).toMatch(/does not vary enough/)
+        expectAgreesWithFit(steady, steadySuitability)
+    })
+
+    test('needs enough samples with attitude', () => {
+        const flight = syntheticFlight(TRUE_CAL, { n: 20 })
+        const suitability = fitSuitability({ ...flight, earthField: EARTH_FIELD })
+        expect(suitability.blockers.offsets).toMatch(/Not enough valid samples \(20, need 30\)/)
+        expectAgreesWithFit(flight, suitability)
+        const nan = flight.roll.map(() => NaN)
+        const noAttitude = fitSuitability({ ...flight, roll: nan, pitch: nan, yaw: nan, earthField: EARTH_FIELD })
+        expect(noAttitude.numSamples).toBe(0)
+        expect(noAttitude.coverage).toBe(0)
     })
 })
 

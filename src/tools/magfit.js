@@ -772,6 +772,134 @@ function failure (message) {
     return { ok: false, message }
 }
 
+// The samples a fit uses and how well they excite the calibration.
+//
+// Samples with an invalid field or attitude (or yaw for yawSource 'att', or
+// current for fitMotor) are dropped, the rest are binned by expected field
+// direction and decimated by bin to at most maxSamples. Returns { numValid,
+// indices, weights, coverage, excitation, expected, currentRange }, where
+// indices are the selected samples, weights their bin weights, coverage the
+// fraction of bins with samples, expected the expected field at the selected
+// samples using the starting yaw (attitude yaw if available, otherwise the
+// raw heading), excitation the fieldExcitation of it and currentRange the
+// battery current range over the selected samples (0 without fitMotor).
+export function selectFitSamples ({
+    raw, roll, pitch, yaw, current, earthField, fitMotor = false, yawSource = 'mag', maxSamples = 5000
+}) {
+    const useAttYaw = yawSource === 'att'
+    const valid = []
+    const validBins = []
+    for (let i = 0; i < raw.x.length; i++) {
+        if (!Number.isFinite(raw.x[i]) || !Number.isFinite(raw.y[i]) || !Number.isFinite(raw.z[i])) {
+            continue
+        }
+        if (!Number.isFinite(roll[i]) || !Number.isFinite(pitch[i])) {
+            continue
+        }
+        if (useAttYaw && !Number.isFinite(yaw[i])) {
+            continue
+        }
+        if (fitMotor && !Number.isFinite(current[i])) {
+            continue
+        }
+        const bin = sampleBin(earthField, raw, roll, pitch, yaw, i)
+        if (bin < 0) {
+            continue
+        }
+        valid.push(i)
+        validBins.push(bin)
+    }
+    // Decimate by attitude bin rather than in time, so a short manoeuvre in a
+    // long level log is not thinned out
+    const picked = binnedSubset(validBins, maxSamples)
+    const indices = picked.map(k => valid[k])
+    const { weights, coverage } = binWeights(picked.map(k => validBins[k]))
+
+    let currentRange = 0
+    if (fitMotor && indices.length > 0) {
+        let min = Infinity
+        let max = -Infinity
+        for (const i of indices) {
+            min = Math.min(min, current[i])
+            max = Math.max(max, current[i])
+        }
+        currentRange = max - min
+    }
+
+    const startYaw = indices.map(i => startingYaw(earthField, raw, roll, pitch, yaw, i))
+    const expected = expectedFromYaw(earthField, subset(roll, indices), subset(pitch, indices), startYaw)
+    return {
+        numValid: valid.length,
+        indices,
+        weights,
+        coverage,
+        excitation: fieldExcitation(expected, weights),
+        expected,
+        currentRange
+    }
+}
+
+// Why the data of selectFitSamples() can't be used for a fit of fitType (with
+// fitMotor), or null if it can
+export function fitBlocker (selection, fitType, fitMotor) {
+    const minSamples = Math.max(MIN_SAMPLES, numColumns(fitType, fitMotor))
+    if (selection.numValid < minSamples) {
+        return `Not enough valid samples (${selection.numValid}, need ${minSamples})`
+    }
+    if (fitMotor && selection.currentRange < MIN_CURRENT_RANGE) {
+        return 'Battery current does not vary enough to fit motor compensation'
+    }
+    if (fitType === 'iron') {
+        const { excitation, coverage } = selection
+        if (!(excitation >= MIN_IRON_EXCITATION)) {
+            return 'Not enough attitude variation to fit iron: the field direction varies by ' +
+                `${(excitation * 100).toFixed(1)}% in its least varied direction, need ` +
+                `${MIN_IRON_EXCITATION * 100}% (mostly level flight). Fit offsets or scale instead, ` +
+                'or use a log with more tilt'
+        }
+        if (!(coverage >= MIN_IRON_COVERAGE)) {
+            return 'Not enough attitude coverage to fit iron: the log covers ' +
+                `${(coverage * 100).toFixed(0)}% of orientations (${Math.round(coverage * NUM_BINS)} of ` +
+                `${NUM_BINS} bins), need ${MIN_IRON_COVERAGE * 100}%. Fit offsets or scale instead, ` +
+                'or use a log with more varied attitudes'
+        }
+    }
+    return null
+}
+
+// Which fits the data allows, without fitting: the checks fitCalibration()
+// makes before solving. Takes the same inputs as fitCalibration() (current
+// may be null). Returns { numSamples, coverage, excitation, currentRange,
+// blockers, motorBlocker } where blockers maps each fit type to why it is not
+// possible (null if it is) and motorBlocker is the same for adding motor
+// compensation to an offsets fit.
+export function fitSuitability ({
+    raw, roll, pitch, yaw, current = null, earthField, yawSource = 'mag', maxSamples = 5000
+}) {
+    const selection = selectFitSamples({ raw, roll, pitch, yaw, earthField, yawSource, maxSamples })
+    const blockers = {}
+    for (const fitType of Object.keys(FIT_TYPES)) {
+        blockers[fitType] = fitBlocker(selection, fitType, false)
+    }
+    let currentRange = 0
+    let motorBlocker = 'No battery current data for motor compensation'
+    if (current) {
+        const withCurrent = selectFitSamples({
+            raw, roll, pitch, yaw, current, earthField, fitMotor: true, yawSource, maxSamples
+        })
+        currentRange = withCurrent.currentRange
+        motorBlocker = fitBlocker(withCurrent, 'offsets', true)
+    }
+    return {
+        numSamples: selection.numValid,
+        coverage: selection.coverage,
+        excitation: selection.excitation,
+        currentRange,
+        blockers,
+        motorBlocker
+    }
+}
+
 // Fit a calibration to raw (uncalibrated) compass data.
 //
 // raw: raw field, roll/pitch/yaw: attitude interpolated to the compass samples
@@ -820,50 +948,15 @@ export function fitCalibration ({
         return failure('No attitude yaw data')
     }
 
-    const valid = []
-    const validBins = []
-    for (let i = 0; i < raw.x.length; i++) {
-        if (!Number.isFinite(raw.x[i]) || !Number.isFinite(raw.y[i]) || !Number.isFinite(raw.z[i])) {
-            continue
-        }
-        if (!Number.isFinite(roll[i]) || !Number.isFinite(pitch[i])) {
-            continue
-        }
-        if (useAttYaw && !Number.isFinite(yaw[i])) {
-            continue
-        }
-        if (fitMotor && !Number.isFinite(current[i])) {
-            continue
-        }
-        const bin = sampleBin(earthField, raw, roll, pitch, yaw, i)
-        if (bin < 0) {
-            continue
-        }
-        valid.push(i)
-        validBins.push(bin)
+    const selection = selectFitSamples({
+        raw, roll, pitch, yaw, current, earthField, fitMotor, yawSource, maxSamples
+    })
+    const blocker = fitBlocker(selection, fitType, fitMotor)
+    if (blocker !== null) {
+        return failure(blocker)
     }
-    const minSamples = Math.max(MIN_SAMPLES, numColumns(fitType, fitMotor))
-    if (valid.length < minSamples) {
-        return failure(`Not enough valid samples (${valid.length}, need ${minSamples})`)
-    }
-    // Decimate by attitude bin rather than in time, so a short manoeuvre in a
-    // long level log is not thinned out
-    const picked = binnedSubset(validBins, maxSamples)
-    const indices = picked.map(k => valid[k])
-    const { weights, coverage } = binWeights(picked.map(k => validBins[k]))
+    const { indices, weights, coverage, excitation, expected } = selection
     const sqrtWeights = weights.map(Math.sqrt)
-
-    if (fitMotor) {
-        let min = Infinity
-        let max = -Infinity
-        for (const i of indices) {
-            min = Math.min(min, current[i])
-            max = Math.max(max, current[i])
-        }
-        if (max - min < MIN_CURRENT_RANGE) {
-            return failure('Battery current does not vary enough to fit motor compensation')
-        }
-    }
 
     // Work on the subset only from here
     const rawSel = subsetField(raw, indices)
@@ -885,27 +978,8 @@ export function fitCalibration ({
         return { cost, expected }
     }
 
-    // Starting point (and binning direction): attitude yaw if available,
-    // otherwise the uncalibrated heading
-    const startYaw = all.map(j => startingYaw(earthField, rawSel, rollSel, pitchSel, yawSel, j))
-    const expected = expectedFromYaw(earthField, rollSel, pitchSel, startYaw)
-
-    const excitation = fieldExcitation(expected, weights)
-    if (fitType === 'iron') {
-        if (!(excitation >= MIN_IRON_EXCITATION)) {
-            return failure('Not enough attitude variation to fit iron: the field direction varies by ' +
-                `${(excitation * 100).toFixed(1)}% in its least varied direction, need ` +
-                `${MIN_IRON_EXCITATION * 100}% (mostly level flight). Fit offsets or scale instead, ` +
-                'or use a log with more tilt')
-        }
-        if (!(coverage >= MIN_IRON_COVERAGE)) {
-            return failure('Not enough attitude coverage to fit iron: the log covers ' +
-                `${(coverage * 100).toFixed(0)}% of orientations (${Math.round(coverage * NUM_BINS)} of ` +
-                `${NUM_BINS} bins), need ${MIN_IRON_COVERAGE * 100}%. Fit offsets or scale instead, ` +
-                'or use a log with more varied attitudes')
-        }
-    }
-
+    // The starting point is the expected field with the starting yaw
+    // (attitude yaw if available, otherwise the uncalibrated heading)
     const initial = solveLinear(rawSel, expected, currentSel, sqrtWeights, all, fitType, fitMotor)
     if (initial.error) {
         return failure(initial.error)
