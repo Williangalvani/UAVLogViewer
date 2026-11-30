@@ -615,7 +615,8 @@ describe('binning', () => {
                 roll: [0],
                 pitch: [0],
                 yaw: [0],
-                earthField: v
+                earthField: v,
+                yawSource: 'att'
             })[0])
         }
         expect(bins.size).toBe(NUM_BINS)
@@ -659,5 +660,25 @@ describe('rangeViolations', () => {
         expect(rangeViolations({ ...identityCalibration(), scale: NaN }).map(w => w.name)).toEqual(['SCALE'])
         // the limits themselves are out of range, like WebTools
         expect(rangeViolations({ ...identityCalibration(), scale: 0.8 }).map(w => w.name)).toEqual(['SCALE'])
+    })
+})
+
+describe('binning with compass yaw', () => {
+    test('does not depend on the EKF yaw', () => {
+        // after the offsets fit the binning heading is the true one
+        const cal = { ...identityCalibration(), offsets: [120, -85, 240] }
+        const flight = syntheticFlight(cal, { n: 2000, seed: 5 })
+        const badYaw = flight.yaw.map((v, i) => v + 1.5 * Math.sin(i / 7))
+        const trueBins = fieldBins({ ...flight, earthField: EARTH_FIELD, yawSource: 'att' })
+        const badBins = fieldBins({ ...flight, yaw: badYaw, earthField: EARTH_FIELD, yawSource: 'att' })
+        const magBins = fieldBins({ ...flight, yaw: badYaw, earthField: EARTH_FIELD, yawSource: 'mag' })
+        const same = (a, b) => a.filter((bin, i) => bin === b[i]).length / a.length
+        expect(same(badBins, trueBins)).toBeLessThan(0.5)
+        expect(same(magBins, trueBins)).toBeGreaterThan(0.99)
+
+        const fit = fitCalibration({ ...flight, yaw: badYaw, earthField: EARTH_FIELD, yawSource: 'mag' })
+        expect(fit.ok).toBe(true)
+        expect(fit.coverage).toBe(binWeights(trueBins).coverage)
+        expectClose(fit.cal.offsets, cal.offsets, 1)
     })
 })

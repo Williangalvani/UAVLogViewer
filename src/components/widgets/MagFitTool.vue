@@ -990,7 +990,9 @@ export default {
             }
             return this.compassInputs.map(input => input.raw === null
                 ? null
-                : Object.freeze(fieldBins({ ...input, earthField: this.earthField })))
+                : Object.freeze(fieldBins({
+                    ...input, earthField: this.earthField, yawSource: this.yawSource, maxSamples: this.maxFitSamples
+                })))
         },
         compassCoverage () {
             return this.compassBins.map(bins => bins ? binWeights(bins).coverage : NaN)

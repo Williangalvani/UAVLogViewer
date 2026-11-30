@@ -610,23 +610,28 @@ function nearestBin (x, y, z) {
     return best
 }
 
-// Starting yaw for a sample: attitude yaw if available, otherwise the heading
-// of the raw field
+function rawHeading (earthField, raw, roll, pitch, i) {
+    return magHeading(raw.x[i], raw.y[i], raw.z[i], roll[i], pitch[i]) + declinationOf(earthField)
+}
+
+// Starting yaw of a fit for a sample: attitude yaw if available, otherwise the
+// heading of the raw field
 function startingYaw (earthField, raw, roll, pitch, yaw, i) {
     if (yaw && Number.isFinite(yaw[i])) {
         return yaw[i]
     }
-    return magHeading(raw.x[i], raw.y[i], raw.z[i], roll[i], pitch[i]) + declinationOf(earthField)
+    return rawHeading(earthField, raw, roll, pitch, i)
 }
 
-// Bin of each sample's expected field direction (using the attitude yaw where
-// available, otherwise the raw heading), -1 where the sample is not usable
-export function fieldBins ({ raw, roll, pitch, yaw, earthField }) {
-    return Array.from(raw.x, (v, i) => sampleBin(earthField, raw, roll, pitch, yaw, i))
+// Bin of each sample's expected field direction, with the yaw of
+// binningYaws(), -1 where the sample is not usable
+export function fieldBins ({ raw, roll, pitch, yaw, earthField, yawSource = 'mag', maxSamples = 5000 }) {
+    const yaws = binningYaws({ raw, roll, pitch, yaw, earthField, yawSource, maxSamples })
+    return Array.from(raw.x, (v, i) => sampleBin(earthField, roll[i], pitch[i], yaws[i]))
 }
 
-function sampleBin (earthField, raw, roll, pitch, yaw, i) {
-    const v = bodyFrameField(earthField, roll[i], pitch[i], startingYaw(earthField, raw, roll, pitch, yaw, i))
+function sampleBin (earthField, roll, pitch, yaw) {
+    const v = bodyFrameField(earthField, roll, pitch, yaw)
     const len = Math.hypot(v[0], v[1], v[2])
     return len > 0 ? nearestBin(v[0] / len, v[1] / len, v[2] / len) : -1
 }
@@ -776,33 +781,35 @@ function failure (message) {
 //
 // Samples with an invalid field or attitude (or yaw for yawSource 'att', or
 // current for fitMotor) are dropped, the rest are binned by expected field
-// direction and decimated by bin to at most maxSamples. Returns { numValid,
-// indices, weights, coverage, excitation, expected, currentRange }, where
-// indices are the selected samples, weights their bin weights, coverage the
-// fraction of bins with samples, expected the expected field at the selected
-// samples using the starting yaw (attitude yaw if available, otherwise the
-// raw heading), excitation the fieldExcitation of it and currentRange the
+// direction, with the yaw of binningYaws() (binYaws if given), and decimated
+// by bin to at most maxSamples. Returns { numValid, indices, weights,
+// coverage, excitation, expected, currentRange }, where indices are the
+// selected samples, weights their bin weights, coverage the fraction of bins
+// with samples, expected the expected field at the selected samples with the
+// binning yaw, excitation the fieldExcitation of it and currentRange the
 // battery current range over the selected samples (0 without fitMotor).
 export function selectFitSamples ({
-    raw, roll, pitch, yaw, current, earthField, fitMotor = false, yawSource = 'mag', maxSamples = 5000
+    raw, roll, pitch, yaw, current, earthField, fitMotor = false, yawSource = 'mag', maxSamples = 5000,
+    binYaws = null
 }) {
-    const useAttYaw = yawSource === 'att'
+    const yaws = binYaws || binningYaws({ raw, roll, pitch, yaw, earthField, yawSource, maxSamples })
+    return selectByYaw({ raw, roll, pitch, current, earthField, fitMotor, maxSamples, yaws })
+}
+
+function selectByYaw ({ raw, roll, pitch, current, earthField, fitMotor, maxSamples, yaws }) {
     const valid = []
     const validBins = []
     for (let i = 0; i < raw.x.length; i++) {
         if (!Number.isFinite(raw.x[i]) || !Number.isFinite(raw.y[i]) || !Number.isFinite(raw.z[i])) {
             continue
         }
-        if (!Number.isFinite(roll[i]) || !Number.isFinite(pitch[i])) {
-            continue
-        }
-        if (useAttYaw && !Number.isFinite(yaw[i])) {
+        if (!Number.isFinite(roll[i]) || !Number.isFinite(pitch[i]) || !Number.isFinite(yaws[i])) {
             continue
         }
         if (fitMotor && !Number.isFinite(current[i])) {
             continue
         }
-        const bin = sampleBin(earthField, raw, roll, pitch, yaw, i)
+        const bin = sampleBin(earthField, roll[i], pitch[i], yaws[i])
         if (bin < 0) {
             continue
         }
@@ -826,8 +833,7 @@ export function selectFitSamples ({
         currentRange = max - min
     }
 
-    const startYaw = indices.map(i => startingYaw(earthField, raw, roll, pitch, yaw, i))
-    const expected = expectedFromYaw(earthField, subset(roll, indices), subset(pitch, indices), startYaw)
+    const expected = expectedFromYaw(earthField, subset(roll, indices), subset(pitch, indices), subset(yaws, indices))
     return {
         numValid: valid.length,
         indices,
@@ -837,6 +843,46 @@ export function selectFitSamples ({
         expected,
         currentRange
     }
+}
+
+// Yaw of each sample for binning: the attitude yaw for yawSource 'att'. For
+// 'mag' the heading the fit will use as near as can be known before fitting:
+// that of the raw field corrected by an offsets fit (binned with the starting
+// yaw), so the bins, weights and coverage don't depend on the EKF yaw when the
+// fit doesn't. The raw heading itself has the full hard iron error. If the
+// offsets can't be fitted, the starting yaw.
+export function binningYaws ({ raw, roll, pitch, yaw, earthField, yawSource = 'mag', maxSamples = 5000 }) {
+    const n = raw.x.length
+    if (yawSource === 'att') {
+        return Array.from(raw.x, (v, i) => yaw[i])
+    }
+    const start = Array.from(raw.x, (v, i) => startingYaw(earthField, raw, roll, pitch, yaw, i))
+    const selection = selectByYaw({ raw, roll, pitch, earthField, fitMotor: false, maxSamples, yaws: start })
+    if (fitBlocker(selection, 'offsets', false) !== null) {
+        return start
+    }
+    const fit = fitSelected({
+        raw,
+        roll,
+        pitch,
+        yaw,
+        earthField,
+        selection,
+        fitType: 'offsets',
+        fitMotor: false,
+        yawSource,
+        maxIterations: 100,
+        tolerance: 1e-6
+    })
+    if (fit.error) {
+        return start
+    }
+    const corrected = applyCalibration(raw, fit.cal)
+    const out = new Array(n)
+    for (let i = 0; i < n; i++) {
+        out[i] = rawHeading(earthField, corrected, roll, pitch, i)
+    }
+    return out
 }
 
 // Why the data of selectFitSamples() can't be used for a fit of fitType (with
@@ -876,7 +922,8 @@ export function fitBlocker (selection, fitType, fitMotor) {
 export function fitSuitability ({
     raw, roll, pitch, yaw, current = null, earthField, yawSource = 'mag', maxSamples = 5000
 }) {
-    const selection = selectFitSamples({ raw, roll, pitch, yaw, earthField, yawSource, maxSamples })
+    const binYaws = binningYaws({ raw, roll, pitch, yaw, earthField, yawSource, maxSamples })
+    const selection = selectFitSamples({ raw, roll, pitch, yaw, earthField, yawSource, maxSamples, binYaws })
     const blockers = {}
     for (const fitType of Object.keys(FIT_TYPES)) {
         blockers[fitType] = fitBlocker(selection, fitType, false)
@@ -885,7 +932,7 @@ export function fitSuitability ({
     let motorBlocker = 'No battery current data for motor compensation'
     if (current) {
         const withCurrent = selectFitSamples({
-            raw, roll, pitch, yaw, current, earthField, fitMotor: true, yawSource, maxSamples
+            raw, roll, pitch, yaw, current, earthField, fitMotor: true, yawSource, maxSamples, binYaws
         })
         currentRange = withCurrent.currentRange
         motorBlocker = fitBlocker(withCurrent, 'offsets', true)
@@ -914,10 +961,11 @@ export function fitSuitability ({
 // Each pass takes a Gauss-Newton step, or if that doesn't reduce the cost,
 // re-solves with the heading held fixed, so the cost never increases.
 //
-// Like WebTools, samples are binned by expected field direction and weighted
-// so every occupied bin counts the same, otherwise a long level log swamps
-// the few tilted samples that make iron observable. The cost, reported error
-// and excitation check all use these weights.
+// Like WebTools, samples are binned by expected field direction (with the yaw
+// of binningYaws()) and weighted so every occupied bin counts the same,
+// otherwise a long level log swamps the few tilted samples that make iron
+// observable. The cost, reported error and excitation check all use these
+// weights.
 //
 // Returns { ok: false, message } if no fit is possible, otherwise { ok: true,
 // valid, violations, cal, ... } where valid is false if any param is outside
@@ -955,14 +1003,49 @@ export function fitCalibration ({
     if (blocker !== null) {
         return failure(blocker)
     }
-    const { indices, weights, coverage, excitation, expected } = selection
+    const { indices, coverage, excitation } = selection
+    const fit = fitSelected({
+        raw, roll, pitch, yaw, current, earthField, selection, fitType, fitMotor, yawSource, maxIterations, tolerance
+    })
+    if (fit.error) {
+        return failure(fit.error)
+    }
+    const { cal, cost, iterations, converged } = fit
+
+    // Like WebTools, a fit with any param out of range is invalid. It is still
+    // returned so the values can be shown.
+    const violations = rangeViolations(cal)
+    return {
+        ok: true,
+        valid: violations.length === 0,
+        violations,
+        cal,
+        // bin weighted, the mean weight is 1
+        rmsError: Math.sqrt(cost / indices.length),
+        numSamples: indices.length,
+        coverage,
+        excitation,
+        iterations,
+        converged
+    }
+}
+
+// The solve of fitCalibration() on the samples of a selectFitSamples()
+// selection (with its weights), which need not have been made from raw.
+// Returns { error } or { cal, cost, iterations, converged } where cost is the
+// weighted sum of squared errors.
+function fitSelected ({
+    raw, roll, pitch, yaw, current, earthField, selection, fitType, fitMotor, yawSource, maxIterations, tolerance
+}) {
+    const useAttYaw = yawSource === 'att'
+    const { indices, weights } = selection
     const sqrtWeights = weights.map(Math.sqrt)
 
     // Work on the subset only from here
     const rawSel = subsetField(raw, indices)
     const rollSel = subset(roll, indices)
     const pitchSel = subset(pitch, indices)
-    const yawSel = hasYaw ? subset(yaw, indices) : null
+    const yawSel = yaw ? subset(yaw, indices) : null
     const currentSel = fitMotor ? subset(current, indices) : null
     const all = [...indices.keys()]
 
@@ -980,9 +1063,11 @@ export function fitCalibration ({
 
     // The starting point is the expected field with the starting yaw
     // (attitude yaw if available, otherwise the uncalibrated heading)
+    const startYaw = all.map(j => startingYaw(earthField, rawSel, rollSel, pitchSel, yawSel, j))
+    const expected = expectedFromYaw(earthField, rollSel, pitchSel, startYaw)
     const initial = solveLinear(rawSel, expected, currentSel, sqrtWeights, all, fitType, fitMotor)
     if (initial.error) {
-        return failure(initial.error)
+        return initial
     }
     let cal = initial.cal
     let state = evaluate(cal)
@@ -1024,23 +1109,7 @@ export function fitCalibration ({
             }
         }
     }
-
-    // Like WebTools, a fit with any param out of range is invalid. It is still
-    // returned so the values can be shown.
-    const violations = rangeViolations(cal)
-    return {
-        ok: true,
-        valid: violations.length === 0,
-        violations,
-        cal,
-        // bin weighted, the mean weight is 1
-        rmsError: Math.sqrt(state.cost / indices.length),
-        numSamples: indices.length,
-        coverage,
-        excitation,
-        iterations,
-        converged
-    }
+    return { cal, cost: state.cost, iterations, converged }
 }
 
 // Parameters outside of PARAM_RANGES: [{ name, value, range }] where name is
