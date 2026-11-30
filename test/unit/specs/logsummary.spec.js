@@ -4,7 +4,8 @@ import { expectedFromYaw, fitSuitability } from '../../../src/tools/magfit'
 import { earthFieldNED } from '../../../src/mavextra/earthfield'
 import { isFirmwareString } from '../../../src/tools/logSummary'
 import { summarizeDataflash } from '../../../src/tools/parsers/dataflashSummary'
-import { isLogFileName, summarizeLog } from '../../../src/tools/parsers/summarizeLog'
+import { summarizeLog } from '../../../src/tools/parsers/summarizeLog'
+import { COLUMNS, FILTERS, formatDuration } from '../../../src/components/logBrowserColumns'
 import { bufferReader, FORMATS, OLD_FORMATS, writerWith } from '../dataflashWriter'
 
 const LAT = -35.3632621
@@ -338,11 +339,77 @@ describe('summarizeLog', () => {
         expect(summary.vehicle).toBe('Sub')
     })
 
-    it('recognizes log files and firmware strings', () => {
-        expect(['a.BIN', 'b.bin', 'c.tlog', 'd.log'].every(isLogFileName)).toBe(true)
-        expect(['a.param', 'b.bin.txt', 'tlog'].some(isLogFileName)).toBe(false)
+    it('recognizes firmware strings', () => {
         expect(isFirmwareString('ArduSub V4.5.0 (12345678)')).toBe(true)
         expect(isFirmwareString('APM:Copter V3.3.3 (abcdef)')).toBe(true)
         expect(isFirmwareString('Frame: QUAD')).toBe(false)
+    })
+})
+
+describe('log browser columns', () => {
+    async function row (buffer) {
+        const summary = await summarizeDataflash(bufferReader(buffer))
+        return { path: 'a/b.bin', file: { size: buffer.byteLength, lastModified: 0 }, summary }
+    }
+
+    function cells (row) {
+        const result = {}
+        for (const column of COLUMNS) {
+            result[column.key] = {
+                value: column.value(row),
+                text: column.text(row),
+                tooltip: column.tooltip ? column.tooltip(row) : undefined,
+                cellClass: column.cellClass ? column.cellClass(row) : undefined,
+                badges: column.badges ? column.badges(row) : undefined
+            }
+        }
+        return result
+    }
+
+    it('show a flight that allows every fit', async () => {
+        const flight = await row(flightLog().buffer)
+        const result = cells(flight)
+        expect(result.firmware.text).toBe('ArduCopter V4.6.0')
+        expect(result.duration.text).toBe('1m 40s')
+        expect(result.armed.text).toBe('1m 00s')
+        expect(result.gpsFix.text).toBe('RTK fixed (2 GPS)')
+        expect(result.gpsFix.cellClass).toBe('good')
+        expect(result.gpsFix.tooltip).toMatch(/^GPS 1: best fix RTK fixed\n {2}3D fix after 11s/)
+        expect(result.timeTo3dFix.text).toBe('11s')
+        expect(result.sats.text).toBe('14 / 14')
+        expect(result.hdop.text).toBe('0.70')
+        expect(result.coverage.cellClass).toBe('good')
+        expect(result.magfit.badges.map(badge => [badge.text, badge.ok])).toEqual([
+            ['offsets', true], ['scale', true], ['iron', true], ['motor', true]
+        ])
+        expect(result.magfit.value).toBe(4)
+        expect(result.current.text).toBe('5.0 - 25.0 A')
+        expect(FILTERS.filter(filter => filter.test(flight.summary)).map(filter => filter.key))
+            .toEqual(['fix3d', 'iron', 'current', 'armed'])
+    })
+
+    it('show logs without GPS or position', async () => {
+        const dive = await row(subLog().buffer)
+        const result = cells(dive)
+        expect(result.date.cellClass).toBe('muted')
+        expect(result.gpsFix.text).toBe('no GPS')
+        expect(result.gpsFix.tooltip).toBe('No GPS messages in the log')
+        expect(result.gpsFix.value).toBe(-1)
+        expect(result.timeTo3dFix.value).toBe(null)
+        expect(result.coverage.value).toBe(null)
+        expect(result.magfit.text).toBe('No location for the earth field')
+        expect(result.magfit.badges).toEqual([])
+        expect(result.current.text).toBe('none')
+        expect(FILTERS.filter(filter => filter.test(dive.summary)).map(filter => filter.key)).toEqual(['armed'])
+
+        const withOrigin = cells(await row(subLog({ origin: true }).buffer))
+        expect(withOrigin.magfit.badges.map(badge => badge.ok)).toEqual([true, true, false, false])
+        expect(withOrigin.magfit.badges[2].tooltip).toMatch(/^Not enough attitude variation/)
+        expect(withOrigin.coverage.tooltip).toMatch(/\(ORGN\)$/)
+    })
+
+    it('format durations', () => {
+        expect([null, 400, 59400, 61000, 3600000 + 120000].map(formatDuration))
+            .toEqual(['', '0s', '59s', '1m 01s', '1h 02m'])
     })
 })

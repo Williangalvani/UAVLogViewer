@@ -1,14 +1,6 @@
 import { isDataflash, summarizeDataflash } from './dataflashSummary'
 import { summarizeTlog } from './tlogSummary'
 
-// Extensions of the logs the log browser lists
-export const LOG_EXTENSIONS = ['.bin', '.tlog', '.log']
-
-export function isLogFileName (name) {
-    const lower = name.toLowerCase()
-    return LOG_EXTENSIONS.some(extension => lower.endsWith(extension))
-}
-
 export function isTlogName (name) {
     return name.toLowerCase().endsWith('.tlog')
 }
