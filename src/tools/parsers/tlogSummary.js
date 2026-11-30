@@ -7,6 +7,9 @@ import { mavlink20, MAVLink20Processor } from '../../libs/mavlink'
 import { LogSummaryBuilder, isFirmwareString } from '../logSummary'
 
 const DEFAULT_CHUNK_SIZE = 4 << 20
+// More than twice the largest packet with its timestamp, so a chunk always
+// holds at least one whole packet
+const MIN_CHUNK_SIZE = 1024
 const TIMESTAMP_SIZE = 8
 const MAGIC_V1 = 254
 const MAGIC_V2 = 253
@@ -116,12 +119,13 @@ export async function summarizeTlog (reader, {
 } = {}) {
     const processor = new MAVLink20Processor()
     const builder = new LogSummaryBuilder()
+    const readSize = Math.max(chunkSize, MIN_CHUNK_SIZE)
     let position = 0
     while (position < reader.size) {
         if (isCancelled && isCancelled()) {
             return null
         }
-        const end = Math.min(reader.size, position + chunkSize)
+        const end = Math.min(reader.size, position + readSize)
         const buffer = await reader.read(position, end)
         const bytes = new Uint8Array(buffer)
         const data = new DataView(buffer)

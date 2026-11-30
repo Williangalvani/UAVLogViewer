@@ -10,6 +10,9 @@ const HEAD2 = 0x95
 const HEADER_SIZE = 3
 const FMT_TYPE = 128
 const DEFAULT_CHUNK_SIZE = 4 << 20
+// Twice the largest message (FMT gives the length in a byte), so a chunk always
+// holds at least one whole message
+const MIN_CHUNK_SIZE = 512
 
 const DEG_TO_RAD = Math.PI / 180
 const GPS_EPOCH_MS = 315964800000
@@ -148,12 +151,13 @@ export async function summarizeDataflash (reader, {
     })
     const formats = []
     const builder = new LogSummaryBuilder()
+    const readSize = Math.max(chunkSize, MIN_CHUNK_SIZE)
     let position = 0
     while (position < reader.size) {
         if (isCancelled && isCancelled()) {
             return null
         }
-        const end = Math.min(reader.size, position + chunkSize)
+        const end = Math.min(reader.size, position + readSize)
         const buffer = await reader.read(position, end)
         const bytes = new Uint8Array(buffer)
         decoder.buffer = buffer
