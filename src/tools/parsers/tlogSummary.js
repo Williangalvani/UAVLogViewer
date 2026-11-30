@@ -80,8 +80,8 @@ const HANDLERS = {
         // centi-amps, -1 if not measured
         builder.batterySample('SYS_STATUS.current_battery', t, m.current_battery < 0 ? NaN : m.current_battery / 100)
     },
-    GPS_GLOBAL_ORIGIN: (builder, m) => builder.location('GPS_GLOBAL_ORIGIN', m.latitude * 1e-7, m.longitude * 1e-7, true),
-    HOME_POSITION: (builder, m) => builder.location('HOME_POSITION', m.latitude * 1e-7, m.longitude * 1e-7, true),
+    GPS_GLOBAL_ORIGIN: (builder, m) => builder.location(m._name, m.latitude * 1e-7, m.longitude * 1e-7, true),
+    HOME_POSITION: (builder, m) => builder.location(m._name, m.latitude * 1e-7, m.longitude * 1e-7, true),
     GLOBAL_POSITION_INT: (builder, m) => builder.location('GLOBAL_POSITION_INT', m.lat * 1e-7, m.lon * 1e-7, false)
 }
 const HANDLERS_BY_ID = {}
