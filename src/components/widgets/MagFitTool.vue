@@ -224,8 +224,7 @@ existing vs new">
 <script>
 import { store } from '../Globals.js'
 import { baseWidget } from './baseWidget'
-import { Vector3 } from '../../mavextra/vector3'
-import { Matrix3 } from '../../mavextra/matrix3'
+import { earthFieldNED } from '../../mavextra/earthfield'
 import { saveAs } from 'file-saver'
 import {
     FIT_TYPES,
@@ -904,19 +903,11 @@ export default {
             return !(lat === 0 && lon === 0)
         },
         earthField () {
-            // NED earth field in mGauss, from the tables in mavextra.js
+            // NED earth field in mGauss
             if (!this.positionValid) {
                 return null
             }
-            const fieldVar = window.get_mag_field_ef(Number(this.position.lat), Number(this.position.lon))
-            if (!fieldVar) {
-                return null
-            }
-            let magEf = new Vector3(fieldVar[2] * 1000.0, 0.0, 0.0)
-            const R = new Matrix3()
-            R.fromEuler(0.0, -window.radians(fieldVar[1]), window.radians(fieldVar[0]))
-            magEf = R.times(magEf)
-            return [magEf.x, magEf.y, magEf.z]
+            return earthFieldNED(Number(this.position.lat), Number(this.position.lon))
         },
         printEarthField () {
             if (!this.earthField) {
