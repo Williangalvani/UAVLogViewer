@@ -172,3 +172,17 @@ describe('MagFitTool orientation check', () => {
         store.trajectories = {}
     })
 })
+
+describe('MagFitTool layout', () => {
+    test('pane is capped to the window from its current position', () => {
+        const vm = new (Vue.extend(MagFitTool))({ propsData: { resizeable: false } })
+        vm.top = 300
+        vm.left = 500
+        expect(vm.paneStyle).toEqual({
+            top: '300px',
+            left: '500px',
+            maxHeight: 'max(200px, calc(100vh - 308px))',
+            maxWidth: 'max(300px, calc(100vw - 508px))'
+        })
+    })
+})

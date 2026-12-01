@@ -1,11 +1,10 @@
 <template>
-    <div :id="getDivName()"
-         v-bind:style='{ top: top + "px", left: left + "px" }'>
+    <div :id="getDivName()" v-bind:style="paneStyle">
+        <div class="header">
+          <h5>Mag Fit Tool</h5>
+          <span class="close-btn" @click="close()" title="Close">&times;</span>
+        </div>
         <div id='paneContent'>
-            <div class="header">
-              <h5>Mag Fit Tool</h5>
-              <span class="close-btn" @click="close()" title="Close">&times;</span>
-            </div>
             <div class="section">
               <h6>Location</h6>
             <table>
@@ -270,6 +269,12 @@ const PARAM_ROWS = [
     { key: 'SCALE', value: cal => cal.scale, digits: 4 },
     ...AXES.map((axis, i) => ({ key: `MOT_${axis}`, value: cal => cal.motor[i], digits: 3 }))
 ]
+
+// The pane sizes to its content but is capped to the window from its current
+// position. The floor keeps it usable when dragged close to the window edge.
+const PANE_EDGE_MARGIN = 8
+const PANE_MIN_HEIGHT = 200
+const PANE_MIN_WIDTH = 300
 
 function formatParamValue (value) {
     return parseFloat(value.toFixed(6)).toString()
@@ -976,6 +981,14 @@ export default {
         }
     },
     computed: {
+        paneStyle () {
+            return {
+                top: `${this.top}px`,
+                left: `${this.left}px`,
+                maxHeight: `max(${PANE_MIN_HEIGHT}px, calc(100vh - ${this.top + PANE_EDGE_MARGIN}px))`,
+                maxWidth: `max(${PANE_MIN_WIDTH}px, calc(100vw - ${this.left + PANE_EDGE_MARGIN}px))`
+            }
+        },
         GpsPosition () {
             const pos = Object.values(this.state.trajectories)[0]?.trajectory[0] ?? null
             if (pos === null) return null
@@ -1266,6 +1279,7 @@ export default {
       display: flex;
       align-items: center;
       justify-content: space-between;
+      flex: none;
       margin: 0 0 8px 0;
       padding-left: 16px;
     }
@@ -1297,6 +1311,7 @@ export default {
       border-radius: 4px;
       width: fit-content;
       max-width: 100%;
+      overflow-x: auto;
       padding: 8px 10px;
       margin-bottom: 8px;
       box-sizing: border-box;
@@ -1426,6 +1441,9 @@ export default {
         padding: 10px;
         width: max-content;
         height: auto;
+        box-sizing: border-box;
+        display: flex;
+        flex-direction: column;
         position: absolute;
         background: rgba(253, 254, 255, 0.856);
         color: #141924;
@@ -1456,8 +1474,9 @@ export default {
     }
 
     div#paneContent {
-        height: auto;
-        overflow: visible;
+        flex: 1 1 auto;
+        min-height: 0;
+        overflow: auto;
         -webkit-user-select: none; /* Chrome all / Safari all */
         -moz-user-select: none; /* Firefox all */
         -ms-user-select: none; /* IE 10+ */
