@@ -14,8 +14,10 @@ import {
     fitCalibration,
     fitSuitability,
     identityCalibration,
+    INTERNAL_ORIENTATION_COST_RATIO,
     interpolate,
     magHeading,
+    ORIENTATION_COST_RATIO,
     MIN_IRON_COVERAGE,
     MIN_IRON_EXCITATION,
     NUM_BINS,
@@ -799,7 +801,7 @@ describe('orientation', () => {
         test.each([[8, 12], [0, 2], [16, 24], [12, 37]])('finds %s logged as %s', (trueRotation, loggedRotation) => {
             const flight = orientedFlight(trueRotation, loggedRotation)
             const check = checkOrientation({
-                ...flight, earthField: EARTH_FIELD, yawSource, orientation: loggedRotation, external: true
+                ...flight, earthField: EARTH_FIELD, yawSource, orientation: loggedRotation
             })
             expect(check.checked).toBe(true)
             expect(check.correct).toBe(false)
@@ -813,7 +815,7 @@ describe('orientation', () => {
         test.each([0, 8, 12, 25, 42])('no false positive for a correct orientation %s', (rotation) => {
             const flight = orientedFlight(rotation, rotation)
             const check = checkOrientation({
-                ...flight, earthField: EARTH_FIELD, yawSource, orientation: rotation, external: true
+                ...flight, earthField: EARTH_FIELD, yawSource, orientation: rotation
             })
             expect(check.checked).toBe(true)
             expect(check.correct).toBe(true)
@@ -826,7 +828,7 @@ describe('orientation', () => {
     test('a duplicate rotation is not reported as wrong', () => {
         // 26 is the same rotation as 14
         const flight = orientedFlight(14, 26)
-        const check = checkOrientation({ ...flight, earthField: EARTH_FIELD, orientation: 26, external: true })
+        const check = checkOrientation({ ...flight, earthField: EARTH_FIELD, orientation: 26 })
         expect(check.correct).toBe(true)
         expect(check.suggestion).toBe(null)
     })
@@ -835,7 +837,7 @@ describe('orientation', () => {
         // Pitch180 is Roll180 then Yaw180: without tilt the compass heading
         // follows the yaw error so the two fit the same
         const flight = orientedFlight(8, 12, { maxTilt: 0 })
-        const options = { ...flight, earthField: EARTH_FIELD, orientation: 12, external: true }
+        const options = { ...flight, earthField: EARTH_FIELD, orientation: 12 }
         const mag = checkOrientation({ ...options, yawSource: 'mag' })
         expect(mag.checked).toBe(true)
         expect(mag.costRatio).toBeLessThan(2)
@@ -844,13 +846,31 @@ describe('orientation', () => {
         expect(checkOrientation({ ...options, yawSource: 'att' }).suggestion).toBe(8)
     })
 
-    test('internal compasses and custom rotations are not checked', () => {
+    test('suggests a rotation only above minCostRatio', () => {
+        // an internal compass logged with the board rotation (AHRS_ORIENTATION 8)
+        // but mounted Pitch180, noisy enough that the evidence is weak
+        const flight = orientedFlight(12, 8, { maxTilt: 30, noise: 60 })
+        const options = { ...flight, earthField: EARTH_FIELD, orientation: 8, yawSource: 'mag' }
+        const external = checkOrientation(options)
+        expect(external.minCostRatio).toBe(ORIENTATION_COST_RATIO)
+        expect(external.costRatio).toBeGreaterThan(ORIENTATION_COST_RATIO)
+        expect(external.costRatio).toBeLessThan(INTERNAL_ORIENTATION_COST_RATIO)
+        expect(external.suggestion).toBe(12)
+        const internal = checkOrientation({ ...options, minCostRatio: INTERNAL_ORIENTATION_COST_RATIO })
+        expect(internal.checked).toBe(true)
+        expect(internal.correct).toBe(false)
+        expect(internal.suggestion).toBe(null)
+        // with the tilts of a full calibration the evidence is strong enough
+        const minCostRatio = INTERNAL_ORIENTATION_COST_RATIO
+        const tilted = orientedFlight(12, 8)
+        const strong = checkOrientation({ ...tilted, earthField: EARTH_FIELD, orientation: 8, minCostRatio })
+        expect(strong.costRatio).toBeGreaterThan(INTERNAL_ORIENTATION_COST_RATIO)
+        expect(strong.suggestion).toBe(12)
+    })
+
+    test('custom rotations are not checked', () => {
         const flight = orientedFlight(8, 12)
-        const options = { ...flight, earthField: EARTH_FIELD }
-        const internal = checkOrientation({ ...options, orientation: 12, external: false })
-        expect(internal.checked).toBe(false)
-        expect(internal.message).toMatch(/Internal.*AHRS_ORIENTATION/)
-        const custom = checkOrientation({ ...options, orientation: 101, external: true })
+        const custom = checkOrientation({ ...flight, earthField: EARTH_FIELD, orientation: 101 })
         expect(custom.checked).toBe(false)
         expect(custom.message).toMatch(/101:Custom 1/)
     })

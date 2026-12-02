@@ -246,7 +246,9 @@ import { earthFieldNED } from '../../mavextra/earthfield'
 import { saveAs } from 'file-saver'
 import {
     FIT_TYPES,
+    INTERNAL_ORIENTATION_COST_RATIO,
     MOT_COMP_CURRENT,
+    ORIENTATION_COST_RATIO,
     YAW_SOURCES,
     applyCalibration,
     assessCurrent,
@@ -274,6 +276,9 @@ const COMPASS_MESSAGE_CANDIDATES = [
 ]
 
 const AXES = ['X', 'Y', 'Z']
+
+// COMPASS_EXTERNx value making the firmware treat a compass as external
+const FORCED_EXTERNAL = 2
 
 const range = (first, last) => Array.from({ length: last - first + 1 }, (v, i) => first + i)
 
@@ -898,7 +903,9 @@ export default {
             return `${name} ${devid} (0x${devid.toString(16).toUpperCase()})`
         },
         orientationParams (compassNumber) {
-            // COMPASS_ORIENTx and COMPASS_EXTERNx, null if not in the log
+            // COMPASS_ORIENTx and COMPASS_EXTERNx, null if not in the log. rotation
+            // is the one the firmware applied, set by the rotationParam param:
+            // COMPASS_ORIENTx if external, AHRS_ORIENTATION (the board) if internal
             const orientationName = this.paramName('ORIENT', compassNumber)
             const externalName = this.externalParamName(compassNumber)
             const orientation = this.parameters[orientationName]
@@ -906,7 +913,15 @@ export default {
             if (!Number.isFinite(orientation) || !Number.isFinite(external)) {
                 return null
             }
-            return { orientationName, orientation: Math.round(orientation), external: external !== 0 }
+            const board = Math.round(this.parameters.AHRS_ORIENTATION || 0)
+            return {
+                orientationName,
+                externalName,
+                orientation: Math.round(orientation),
+                external: external !== 0,
+                rotation: external !== 0 ? Math.round(orientation) : board,
+                rotationParam: external !== 0 ? orientationName : 'AHRS_ORIENTATION'
+            }
         },
         runOrientationCheck (instance) {
             // like WebTools, checked when fitting
@@ -915,8 +930,8 @@ export default {
             let result
             if (!params) {
                 result = { checked: false, message: 'no COMPASS_ORIENT or COMPASS_EXTERN params in the log' }
-            } else if (this.state.params.changedDuringLog(params.orientationName)) {
-                result = { checked: false, message: `${params.orientationName} changed during the log` }
+            } else if (this.state.params.changedDuringLog(params.rotationParam)) {
+                result = { checked: false, message: `${params.rotationParam} changed during the log` }
             } else if (!input || input.error) {
                 result = { checked: false, message: input ? input.error : 'No compass data' }
             } else {
@@ -927,8 +942,8 @@ export default {
                     yaw: input.yaw,
                     earthField: this.earthField,
                     yawSource: this.yawSource,
-                    orientation: params.orientation,
-                    external: params.external,
+                    orientation: params.rotation,
+                    minCostRatio: params.external ? ORIENTATION_COST_RATIO : INTERNAL_ORIENTATION_COST_RATIO,
                     // cost ratios don't need a fully converged fit for every rotation
                     tolerance: 1e-6
                 })
@@ -940,6 +955,14 @@ export default {
                 earthField: this.earthField
             }))
         },
+        orientationRemedy (index, rotation) {
+            // params for a compass to be rotated by rotation, [[name, value]]. An
+            // internal compass is rotated with the board unless forced external
+            // (COMPASS_EXTERNx 2), then COMPASS_ORIENTx replaces AHRS_ORIENTATION
+            const params = this.orientationParams(index + 1)
+            const remedy = [[params.orientationName, rotation]]
+            return params.external ? remedy : [[params.externalName, FORCED_EXTERNAL], ...remedy]
+        },
         orientationSuggestion (index) {
             const check = this.orientationChecks[index]
             return check && check.checked ? check.suggestion : null
@@ -949,21 +972,18 @@ export default {
             if (!params) {
                 return '--'
             }
-            if (!params.external) {
-                return `board ${rotationName(Math.round(this.parameters.AHRS_ORIENTATION || 0))}`
-            }
-            return rotationName(params.orientation)
+            return (params.external ? '' : 'board ') + rotationName(params.rotation)
         },
         orientationTitle (index) {
             const params = this.orientationParams(index + 1)
             if (!params) {
                 return 'No COMPASS_ORIENT or COMPASS_EXTERN params in the log'
             }
-            if (!params.external) {
-                return `Internal compass: rotated with the board by AHRS_ORIENTATION, ${params.orientationName} ` +
-                    'is not used. Not checked.'
-            }
-            let title = `External compass: ${params.orientationName} ${rotationName(params.orientation)}.`
+            let title = params.external
+                ? `External compass: ${params.orientationName} ${rotationName(params.orientation)}.`
+                : `Internal compass: rotated with the board by AHRS_ORIENTATION ${rotationName(params.rotation)}, ` +
+                    `${params.orientationName} is not used. Only reported as wrong on strong evidence (cost ratio ` +
+                    `over ${INTERNAL_ORIENTATION_COST_RATIO}).`
             const check = this.orientationChecks[index]
             if (!check) {
                 title += ' Checked when fitting.'
@@ -1381,16 +1401,18 @@ export default {
                 if (!check || !check.checked || check.suggestion === null) {
                     return []
                 }
-                const name = check.params.orientationName
+                const remedy = this.orientationRemedy(index, check.suggestion)
+                    .map(([name, value]) => `${name} ${value}`).join(' and ')
                 const yawNote = check.yawSource === this.yawSource
                     ? ''
                     : `, checked with ${YAW_SOURCES[check.yawSource].toLowerCase()}`
-                return [`Compass ${index + 1} possible incorrect orientation: ${rotationName(check.orientation)}, ` +
-                    `should be ${rotationName(check.suggestion)}? ` +
+                const what = check.params.external ? '' : ' (internal, board)'
+                return [`Compass ${index + 1} possible incorrect orientation${what}: ` +
+                    `${rotationName(check.orientation)}, should be ${rotationName(check.suggestion)}? ` +
                     `(cost ratio ${this.formatCostRatio(check.costRatio)}, ` +
                     `offsets fit error ${check.loggedRmsError.toFixed(0)} → ` +
-                    `${check.results[0].rmsError.toFixed(0)} mGauss${yawNote}). Suggested ${name} ` +
-                    `${check.suggestion}, then calibrate again: fits here use the logged orientation.`]
+                    `${check.results[0].rmsError.toFixed(0)} mGauss${yawNote}). Suggested ${remedy}, ` +
+                    'then calibrate again: fits here use the logged orientation.']
             })
         },
         fitWarnings () {

@@ -1292,6 +1292,11 @@ export const CHECKED_ROTATIONS = [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24,
 // than this times its cost
 export const ORIENTATION_COST_RATIO = 2
 
+// Internal compasses are mounted with the IMUs, so a wrong orientation is
+// less likely and is only suggested on stronger evidence, the confidence the
+// firmware calibrator needs to report a non-right angle orientation
+export const INTERNAL_ORIENTATION_COST_RATIO = 4
+
 export function rotationName (rotation) {
     const name = rotation in ROTATIONS ? ROTATIONS[rotation].name : CUSTOM_ROTATION_NAMES[rotation] || 'Unknown'
     return `${rotation}:${name}`
@@ -1331,13 +1336,13 @@ function transpose3 (m) {
 // (and the logged one) rotated into the body frame and fitted with offsets
 // (with yawSource, on the same samples and weights for all rotations). The
 // rotation with the lowest cost is suggested if it is not the logged one and
-// the next best cost is more than ORIENTATION_COST_RATIO times it.
+// the next best cost is more than minCostRatio times it.
 //
-// raw is as for fitCalibration(), orientation is the
-// COMPASS_ORIENTx value and external whether the compass is external
-// (COMPASS_EXTERNx not 0). The firmware only rotates external compasses by
-// COMPASS_ORIENTx, internal ones are rotated with the board by
-// AHRS_ORIENTATION (as the IMUs, so the attitude) and are not checked.
+// raw is as for fitCalibration(), orientation the rotation the firmware
+// applied to the compass: COMPASS_ORIENTx for external compasses (and forced
+// external, COMPASS_EXTERNx 2), AHRS_ORIENTATION for internal ones, which are
+// rotated with the board. Use INTERNAL_ORIENTATION_COST_RATIO for internal
+// compasses.
 //
 // Returns { checked: false, message } if the orientation can't be checked,
 // otherwise { checked: true, orientation, correct, costRatio, suggestion,
@@ -1346,13 +1351,10 @@ function transpose3 (m) {
 // fitCalibration(), loggedRmsError that of the logged orientation and
 // suggestion the rotation to use, or null.
 export function checkOrientation ({
-    raw, roll, pitch, yaw, earthField, yawSource = 'mag', orientation, external,
+    raw, roll, pitch, yaw, earthField, yawSource = 'mag', orientation, minCostRatio = ORIENTATION_COST_RATIO,
     maxSamples = 2000, maxIterations = 100, tolerance = 1e-9
 }) {
     const skip = message => ({ checked: false, message })
-    if (!external) {
-        return skip('Internal compass, rotated with the board by AHRS_ORIENTATION')
-    }
     const logged = rotationMatrix(orientation)
     if (logged === null) {
         return skip(`Can't check rotation ${rotationName(orientation)}`)
@@ -1406,7 +1408,8 @@ export function checkOrientation ({
         orientation,
         correct,
         costRatio,
-        suggestion: !correct && costRatio > ORIENTATION_COST_RATIO ? results[0].rotation : null,
+        minCostRatio,
+        suggestion: !correct && costRatio > minCostRatio ? results[0].rotation : null,
         loggedRmsError: loggedResult ? loggedResult.rmsError : NaN,
         results: results.map(({ rotation, rmsError, cal }) => ({ rotation, rmsError, cal }))
     }

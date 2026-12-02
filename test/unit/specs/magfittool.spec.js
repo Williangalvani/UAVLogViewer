@@ -174,7 +174,7 @@ describe('MagFitTool battery current check', () => {
 })
 
 describe('MagFitTool orientation check', () => {
-    test('warns about a wrong external compass orientation and skips internal compasses', () => {
+    test('warns about wrong external and internal compass orientations', () => {
         const lat = 48.43
         const lon = -123.37
         const n = 1500
@@ -188,30 +188,42 @@ describe('MagFitTool orientation check', () => {
         const pitch = sampleTime.map(() => random() * Math.PI / 3)
         const yaw = sampleTime.map(() => random() * Math.PI)
         const body = expectedFromYaw(earthFieldNED(lat, lon), roll, pitch, yaw)
-        // compass 2 is mounted Roll180 (sensor = Roll180 body) but logged as
-        // Pitch180, the firmware rotates it into the body frame with that
-        const toSensor = rotationMatrix(8)
-        const toBody = rotationMatrix(12)
-        const wrong = { x: [], y: [], z: [] }
-        for (let i = 0; i < n; i++) {
-            const v = [body.x[i], body.y[i], body.z[i]]
-            const sensor = [0, 1, 2].map(k => toSensor[0][k] * v[0] + toSensor[1][k] * v[1] + toSensor[2][k] * v[2])
-            const logged = toBody.map(row => row[0] * sensor[0] + row[1] * sensor[1] + row[2] * sensor[2])
-            wrong.x.push(logged[0] + 3 * random())
-            wrong.y.push(logged[1] + 3 * random())
-            wrong.z.push(logged[2] + 3 * random())
+        // field logged by a compass mounted with trueRotation (sensor =
+        // trueRotation body) that the firmware rotates into the body frame
+        // with loggedRotation
+        const mounted = (trueRotation, loggedRotation) => {
+            const toSensor = rotationMatrix(trueRotation)
+            const toBody = rotationMatrix(loggedRotation)
+            const field = { x: [], y: [], z: [] }
+            for (let i = 0; i < n; i++) {
+                const v = [body.x[i], body.y[i], body.z[i]]
+                const sensor = [0, 1, 2].map(k =>
+                    toSensor[0][k] * v[0] + toSensor[1][k] * v[1] + toSensor[2][k] * v[2])
+                const logged = toBody.map(row => row[0] * sensor[0] + row[1] * sensor[1] + row[2] * sensor[2])
+                field.x.push(logged[0] + 3 * random())
+                field.y.push(logged[1] + 3 * random())
+                field.z.push(logged[2] + 3 * random())
+            }
+            return field
         }
+        // compass 1 is internal, rotated with the board (Roll180) but mounted
+        // Yaw90 to it, compass 2 external, mounted Roll180 but set to Pitch180
+        const internal = mounted(10, 8)
+        const external = mounted(8, 12)
+        const correct = mounted(8, 8)
         store.logType = 'tlog'
         store.params = new ParamSeeker([
-            [0, 'COMPASS_ORIENT', 8], [0, 'COMPASS_EXTERNAL', 0],
+            [0, 'COMPASS_ORIENT', 0], [0, 'COMPASS_EXTERNAL', 0],
             [0, 'COMPASS_ORIENT2', 12], [0, 'COMPASS_EXTERN2', 1],
-            [0, 'AHRS_ORIENTATION', 0]
+            [0, 'COMPASS_ORIENT3', 0], [0, 'COMPASS_EXTERN3', 0],
+            [0, 'AHRS_ORIENTATION', 8]
         ])
         store.trajectories = { GLOBAL_POSITION_INT: { trajectory: [[lon, lat, 0]] } }
         /* eslint-disable camelcase */
         store.messages = {
-            RAW_IMU: { time_boot_ms: sampleTime, xmag: body.x, ymag: body.y, zmag: body.z },
-            SCALED_IMU2: { time_boot_ms: sampleTime, xmag: wrong.x, ymag: wrong.y, zmag: wrong.z },
+            RAW_IMU: { time_boot_ms: sampleTime, xmag: internal.x, ymag: internal.y, zmag: internal.z },
+            SCALED_IMU2: { time_boot_ms: sampleTime, xmag: external.x, ymag: external.y, zmag: external.z },
+            SCALED_IMU3: { time_boot_ms: sampleTime, xmag: correct.x, ymag: correct.y, zmag: correct.z },
             ATTITUDE: { time_boot_ms: sampleTime, roll, pitch, yaw }
         }
         /* eslint-enable camelcase */
@@ -219,16 +231,26 @@ describe('MagFitTool orientation check', () => {
         store.messageTypes = {}
         Vue.prototype.$eventHub = new Vue()
         const vm = makeTool()
-        expect(vm.orientationLabel(0)).toBe('board 0:None')
+        expect(vm.orientationLabel(0)).toBe('board 8:Roll180')
         expect(vm.orientationLabel(1)).toBe('12:Pitch180')
         expect(vm.orientationWarnings).toEqual([])
         vm.runFit(0)
         vm.runFit(1)
-        expect(vm.orientationChecks[0].checked).toBe(false)
-        expect(vm.orientationTitle(0)).toMatch(/Internal compass.*AHRS_ORIENTATION.*COMPASS_ORIENT is not used/)
+        vm.runFit(2)
+        expect(vm.orientationChecks.map(check => check.checked)).toEqual([true, true, true])
+        expect(vm.orientationChecks[0].minCostRatio).toBe(4)
+        expect(vm.orientationTitle(0)).toMatch(new RegExp('^Internal compass: rotated with the board by ' +
+            'AHRS_ORIENTATION 8:Roll180, COMPASS_ORIENT is not used. Only reported as wrong on strong evidence ' +
+            '\\(cost ratio over 4\\). Best fit is 10:Yaw90Roll180, cost ratio'))
+        expect(vm.orientationSuggestion(0)).toBe(10)
         expect(vm.orientationSuggestion(1)).toBe(8)
-        expect(vm.orientationWarnings.length).toBe(1)
-        expect(vm.orientationWarnings[0]).toMatch(new RegExp('^Compass 2 possible incorrect orientation: ' +
+        expect(vm.orientationChecks[2].correct).toBe(true)
+        expect(vm.orientationSuggestion(2)).toBe(null)
+        expect(vm.orientationWarnings.length).toBe(2)
+        expect(vm.orientationWarnings[0]).toMatch(new RegExp('^Compass 1 possible incorrect orientation ' +
+            '\\(internal, board\\): 8:Roll180, should be 10:Yaw90Roll180\\? \\(cost ratio [^,]+, offsets fit error ' +
+            '\\d+ → \\d mGauss\\)\\. Suggested COMPASS_EXTERNAL 2 and COMPASS_ORIENT 10,'))
+        expect(vm.orientationWarnings[1]).toMatch(new RegExp('^Compass 2 possible incorrect orientation: ' +
             '12:Pitch180, should be 8:Roll180\\? \\(cost ratio [^,]+, offsets fit error \\d+ → \\d mGauss\\)\\. ' +
             'Suggested COMPASS_ORIENT2 8,'))
         store.trajectories = {}
