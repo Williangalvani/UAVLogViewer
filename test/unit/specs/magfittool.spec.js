@@ -186,3 +186,24 @@ describe('MagFitTool layout', () => {
         })
     })
 })
+
+describe('MagFitTool compass labels', () => {
+    test('decoded from COMPASS_DEV_IDx, falling back to the number', () => {
+        store.params = new ParamSeeker([
+            [0, 'COMPASS_OFS_X', 0],
+            [0, 'COMPASS_DEV_ID', 1122353], [0, 'COMPASS_EXTERNAL', 1],
+            [0, 'COMPASS_DEV_ID2', 97539],
+            [0, 'COMPASS_DEV_ID3', 0], [0, 'COMPASS_EXTERN3', 0]
+        ])
+        const vm = new (Vue.extend(MagFitTool))({ propsData: { resizeable: false } })
+        expect(vm.compassLabel(0)).toBe('Compass 1 · RM3100 (I2C6 0x20, external)')
+        expect(vm.compassLabel(1)).toBe('Compass 2 · DroneCAN (CAN0 node 125)')
+        expect(vm.compassLabel(2)).toBe('Compass 3')
+        expect(vm.compassDeviceTitle(0)).toBe('COMPASS_DEV_ID 1122353 (0x112031)')
+
+        store.params = new ParamSeeker([[0, 'COMPASS_OFS_X', 0]])
+        expect(vm.compassLabel(0)).toBe('Compass 1')
+        expect(vm.compassDeviceDetails(0)).toEqual([])
+        expect(vm.compassDeviceTitle(0)).toBe('No COMPASS_DEV_ID param in the log')
+    })
+})

@@ -78,6 +78,7 @@ Attitude: logged EKF yaw, which was itself estimated using the compass.">
               <table v-if="compassInputs.length" class="results">
                   <tr>
                       <th>Compass</th>
+                      <th class="device" title="Sensor type and bus decoded from COMPASS_DEV_IDx">Device</th>
                       <th>Message</th>
                       <th>ofsx</th>
                       <th>ofsy</th>
@@ -95,6 +96,13 @@ weighted by orientation">
                   </tr>
                   <tr :key="'param' + index" v-for="(params, index) in compassParams">
                     <td>{{ index + 1 }}</td>
+                    <td class="device" :title="compassDeviceTitle(index)">
+                      <template v-if="compassDeviceDetails(index).length">
+                        {{ compassDeviceDetails(index)[0] }}
+                        <span class="device-bus">{{ compassDeviceDetails(index)[1] }}</span>
+                      </template>
+                      <template v-else>--</template>
+                    </td>
                     <td>{{ compassMessageNames[index] }}</td>
                     <td>{{ params.offsets[0].toFixed(1) }}</td>
                     <td>{{ params.offsets[1].toFixed(1) }}</td>
@@ -138,13 +146,13 @@ weighted by orientation">
                 Compare
                 <select v-model.number="diffCompassA">
                   <option v-for="(name, index) in compassMessageNames" :key="'a' + index" :value="index">
-                    {{ index + 1 }}
+                    {{ compassLabel(index) }}
                   </option>
                 </select>
                 vs
                 <select v-model.number="diffCompassB">
                   <option v-for="(name, index) in compassMessageNames" :key="'b' + index" :value="index">
-                    {{ index + 1 }}
+                    {{ compassLabel(index) }}
                   </option>
                 </select>
               </div>
@@ -155,7 +163,7 @@ weighted by orientation">
                       @click="plotNewHeadingDiff(diffCompassA, diffCompassB)">Plot heading diff (fitted)</button>
             </div>
             <div class="section" v-if="residualPlot">
-              <h6>Field error, compass {{ residualInstance + 1 }}</h6>
+              <h6>Field error, {{ compassLabel(residualInstance) }}</h6>
               <svg class="residual-chart" :width="chartWidth" :height="chartHeight">
                 <polyline :points="residualPlot.before" fill="none" stroke="#9aa3ad" stroke-width="1"/>
                 <polyline :points="residualPlot.after" fill="none" stroke="#1a7f37" stroke-width="1.2"/>
@@ -174,6 +182,8 @@ weighted by orientation">
                         Compass {{ index + 1 }}
                         <span v-if="!fits[index].valid" class="invalid-fit"
                               title="Parameters out of range, this fit can't be downloaded">(invalid)</span>
+                        <div v-if="compassDeviceLabel(index)" class="device-bus"
+                             :title="compassDeviceTitle(index)">{{ compassDeviceLabel(index) }}</div>
                       </th>
                   </tr>
                   <tr>
@@ -248,6 +258,7 @@ import {
     scaleValid,
     weightedRms
 } from '../../tools/magfit'
+import { compassDevice } from '../../tools/deviceid'
 
 // Candidate compass message keys, in priority order. Covers tlogs (RAW_IMU,
 // SCALED_IMU*), modern dataflash instanced messages (MAG[0..2]) and older
@@ -345,7 +356,8 @@ export default {
             for (const index of this.validIndices) {
                 const fit = this.fits[index]
                 const compassNumber = index + 1
-                lines.push(`# Compass ${compassNumber} (${this.compassMessageNames[index]}): ` +
+                const source = [this.compassMessageNames[index], ...this.compassDeviceDetails(index)].join(', ')
+                lines.push(`# Compass ${compassNumber} (${source}): ` +
                     `${this.fitDescription(fit)}, error ${this.formatComparison(index)} mGauss`)
                 for (const row of PARAM_ROWS) {
                     lines.push(`${this.fullParamName(row.key, compassNumber)},${formatParamValue(row.value(fit.cal))}`)
@@ -744,13 +756,47 @@ export default {
                 this.runOrientationCheck(instance)
             }
         },
-        orientationParams (compassNumber) {
-            // COMPASS_ORIENTx and COMPASS_EXTERNx (EXTERNAL for the first compass),
-            // null if not in the log
-            const orientationName = this.paramName('ORIENT', compassNumber)
-            const externalName = this.newParamFormat || compassNumber === 1
+        externalParamName (compassNumber) {
+            // COMPASS_EXTERNx, EXTERNAL for the first compass
+            return this.newParamFormat || compassNumber === 1
                 ? this.paramName('EXTERNAL', compassNumber)
                 : `COMPASS_EXTERN${compassNumber}`
+        },
+        compassDeviceDetails (index) {
+            // [name, bus, external/internal] from COMPASS_DEV_IDx and COMPASS_EXTERNx,
+            // empty if the log has no device ID for this compass
+            const device = compassDevice(this.parameters[this.paramName('DEV_ID', index + 1)])
+            if (device === null) {
+                return []
+            }
+            const external = this.parameters[this.externalParamName(index + 1)]
+            const details = [device.name, device.bus]
+            if (Number.isFinite(external)) {
+                details.push(external !== 0 ? 'external' : 'internal')
+            }
+            return details
+        },
+        compassDeviceLabel (index) {
+            // e.g. 'RM3100 (I2C1 0x20, external)', '' if unknown
+            const [name, ...details] = this.compassDeviceDetails(index)
+            return name === undefined ? '' : `${name} (${details.join(', ')})`
+        },
+        compassLabel (index) {
+            const device = this.compassDeviceLabel(index)
+            return `Compass ${index + 1}` + (device ? ` · ${device}` : '')
+        },
+        compassDeviceTitle (index) {
+            const name = this.paramName('DEV_ID', index + 1)
+            const devid = this.parameters[name]
+            if (!Number.isFinite(devid)) {
+                return `No ${name} param in the log`
+            }
+            return `${name} ${devid} (0x${devid.toString(16).toUpperCase()})`
+        },
+        orientationParams (compassNumber) {
+            // COMPASS_ORIENTx and COMPASS_EXTERNx, null if not in the log
+            const orientationName = this.paramName('ORIENT', compassNumber)
+            const externalName = this.externalParamName(compassNumber)
             const orientation = this.parameters[orientationName]
             const external = this.parameters[externalName]
             if (!Number.isFinite(orientation) || !Number.isFinite(external)) {
@@ -1340,6 +1386,15 @@ export default {
     table.results th:first-child,
     table.results td:first-child {
       text-align: center;
+    }
+    table.results th.device,
+    table.results td.device {
+      text-align: left;
+    }
+    .device-bus {
+      color: #6b7280;
+      font-weight: 400;
+      text-transform: none;
     }
     table.results td.actions {
       text-align: center;
