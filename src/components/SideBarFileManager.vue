@@ -3,6 +3,11 @@
         <li  v-if="file==null && !sampleLoaded" >
             <a @click="onLoadSample('sample')" class="section"><i class="fas fa-play"></i>  Open Sample </a>
         </li>
+        <li v-if="file==null && !sampleLoaded">
+            <a @click="state.showLogBrowser = true" class="section"
+               title="List the logs in a folder with their GPS and MAGFit summaries">
+                <i class="fas fa-folder-open"></i> Browse Folder </a>
+        </li>
         <li v-if="url">
             <a @click="share" class="section"><i class="fas fa-share-alt"></i> {{ shared ? 'Copied to clipboard!' :
                 'Share link'}}</a>
@@ -58,9 +63,11 @@ export default {
     created () {
         this.$eventHub.$on('loadType', this.loadType)
         this.$eventHub.$on('trimFile', this.trimFile)
+        this.$eventHub.$on('loadLogFile', this.process)
     },
     beforeDestroy () {
         this.$eventHub.$off('open-sample')
+        this.$eventHub.$off('loadLogFile', this.process)
     },
     methods: {
         trimFile () {
@@ -236,8 +243,15 @@ export default {
                     isTlog: false,
                     isDji: false
                 })
+            } else if (event.data.type === 'openLogFile' && event.origin === window.location.origin &&
+                       this.state.file === null) {
+                // from the log browser of the tab that opened this one
+                this.process(event.data.file)
             }
         })
+        if (window.opener && this.state.file === null) {
+            window.opener.postMessage({ type: 'logViewerReady' }, window.location.origin)
+        }
         worker.onmessage = (event) => {
             if (event.data.percentage) {
                 this.state.processPercentage = event.data.percentage

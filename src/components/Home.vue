@@ -21,6 +21,9 @@
             <sidebar/>
 
             <main class="col-md-9 ml-sm-auto col-lg-10 flex-column d-sm-flex" role="main">
+                <!-- kept alive once opened, so closing it keeps the scanned folder -->
+                <LogBrowser v-if="logBrowserOpened" v-show="state.showLogBrowser" class="log-browser-panel"
+                            @close="state.showLogBrowser = false"/>
 
                 <div class="row"
                      v-bind:class="[state.showMap ? 'h-50' : 'h-100']"
@@ -76,6 +79,7 @@ import { MavlinkDataExtractor } from '../tools/mavlinkDataExtractor'
 import { DjiDataExtractor } from '../tools/djiDataExtractor'
 import MagFitTool from '@/components/widgets/MagFitTool.vue'
 import EkfHelperTool from '@/components/widgets/EkfHelperTool.vue'
+import LogBrowser from '@/components/LogBrowser.vue'
 import Vue from 'vue'
 
 export default {
@@ -94,7 +98,15 @@ export default {
     data () {
         return {
             state: store,
-            dataExtractor: null
+            dataExtractor: null,
+            logBrowserOpened: store.showLogBrowser
+        }
+    },
+    watch: {
+        'state.showLogBrowser' (show) {
+            if (show) {
+                this.logBrowserOpened = true
+            }
         }
     },
     methods: {
@@ -255,7 +267,8 @@ export default {
         DeviceIDViewer,
         AttitudeViewer,
         MagFitTool,
-        EkfHelperTool
+        EkfHelperTool,
+        LogBrowser
     },
     computed: {
         mapOk () {
@@ -350,6 +363,15 @@ export default {
         background-color: black;
         opacity: 0.75;
         text-align: center;
+    }
+
+    .log-browser-panel {
+        position: absolute;
+        top: 0;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        z-index: 900;
     }
 
     .map-error-container {

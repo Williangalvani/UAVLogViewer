@@ -62,6 +62,11 @@
                           <input type="checkbox" v-model="state.showEkfHelper">
                           <a class="check-font"> EKF helper </a>
                         </label>
+                        <label title="List the logs in a folder, opening one opens a new tab">
+                          <i class="fa fa-folder-open circle"></i>
+                          <input type="checkbox" v-model="state.showLogBrowser">
+                          <a class="check-font"> Log Browser </a>
+                        </label>
                         <label v-if="state.textMessages">
                           <i class="fa fa-comment circle"></i>
                           <input type="checkbox" v-model="state.showMessages">
