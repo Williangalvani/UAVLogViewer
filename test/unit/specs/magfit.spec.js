@@ -1,5 +1,6 @@
 import {
     applyCalibration,
+    assessCurrent,
     binnedSubset,
     binWeights,
     bodyFrameField,
@@ -665,6 +666,52 @@ describe('rangeViolations', () => {
         expect(rangeViolations({ ...identityCalibration(), scale: NaN }).map(w => w.name)).toEqual(['SCALE'])
         // the limits themselves are out of range, like WebTools
         expect(rangeViolations({ ...identityCalibration(), scale: 0.8 }).map(w => w.name)).toEqual(['SCALE'])
+    })
+})
+
+describe('assessCurrent', () => {
+    const n = 200
+    const throttle = Array.from({ length: n }, (v, i) => 0.5 + 0.4 * Math.sin(i / 10))
+    const motorCurrent = throttle.map(t => 1 + 40 * t)
+
+    test('accepts a current that follows the motor output', () => {
+        const check = assessCurrent({ current: motorCurrent, throttle, armed: throttle.map(() => true) })
+        expect(check.usable).toBe(true)
+        expect(check.reasons).toEqual([])
+        expect(check.correlation).toBeCloseTo(1, 5)
+    })
+
+    test('rejects a negative constant current at zero throttle', () => {
+        // the boat log: -133 A while disarmed in MANUAL with the outputs at trim
+        const current = Array.from({ length: n }, (v, i) => -133 + 0.5 * Math.sin(i))
+        const check = assessCurrent({ current, throttle: throttle.map(() => 0) })
+        expect(check.usable).toBe(false)
+        expect(check.reasons).toEqual([
+            'negative (median -133.0 A)',
+            'constant (-133.5 to -132.5 A)',
+            'the motor output was zero for the whole log',
+            '133.0 A with the motors off'
+        ])
+    })
+
+    test('rejects a current while never armed', () => {
+        const check = assessCurrent({ current: motorCurrent, armed: motorCurrent.map(() => false) })
+        expect(check.reasons).toContain('the vehicle was not armed during the log')
+        expect(check.reasons).toContain('22.6 A with the motors off')
+    })
+
+    test('rejects a current that does not follow the motor output', () => {
+        const current = throttle.map((t, i) => 20 + 10 * Math.cos(i * 1.7))
+        const check = assessCurrent({ current, throttle })
+        expect(check.usable).toBe(false)
+        expect(check.reasons).toHaveLength(1)
+        expect(check.reasons[0]).toMatch(/^does not follow the motor output \(correlation -?0\.\d\d\)$/)
+    })
+
+    test('without throttle or arming only checks the current itself', () => {
+        expect(assessCurrent({ current: motorCurrent }).usable).toBe(true)
+        expect(assessCurrent({ current: motorCurrent.map(() => 5) }).reasons).toEqual(['constant (5.0 to 5.0 A)'])
+        expect(assessCurrent({ current: [1, 2, NaN] }).reasons).toEqual(['only 2 current samples'])
     })
 })
 

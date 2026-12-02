@@ -55,9 +55,11 @@
                 <tr>
                   <td>Motor comp</td>
                   <td>
-                    <label :title="currentSource ? '' : 'The log has no battery current'">
-                      <input type="checkbox" v-model="fitMotor" :disabled="!currentSource">
-                      {{ currentSource ? 'fit from ' + currentSource.name : 'no battery current in log' }}
+                    <label :title="currentSource ? currentWarning || '' : 'The log has no battery current'">
+                      <input type="checkbox" v-model="fitMotor" :disabled="!motorFitAllowed">
+                      {{ !currentSource ? 'no battery current in log'
+                        : currentWarning ? currentSource.name + ' looks wrong, not fitted'
+                          : 'fit from ' + currentSource.name }}
                     </label>
                   </td>
                 </tr>
@@ -247,6 +249,7 @@ import {
     MOT_COMP_CURRENT,
     YAW_SOURCES,
     applyCalibration,
+    assessCurrent,
     binWeights,
     calibrationError,
     checkOrientation,
@@ -271,6 +274,16 @@ const COMPASS_MESSAGE_CANDIDATES = [
 ]
 
 const AXES = ['X', 'Y', 'Z']
+
+const range = (first, last) => Array.from({ length: last - first + 1 }, (v, i) => first + i)
+
+// SERVOn_FUNCTION values of outputs driving a motor: throttle, throttle
+// left/right, motors 1 to 32
+const THROTTLE_SERVO_FUNCTION = 70
+const THROTTLE_LR_SERVO_FUNCTIONS = new Set([73, 74])
+const MOTOR_SERVO_FUNCTIONS = new Set([
+    THROTTLE_SERVO_FUNCTION, ...THROTTLE_LR_SERVO_FUNCTIONS, ...range(33, 40), ...range(82, 85), ...range(160, 179)
+])
 
 // Rows of the new calibration table, in param file order
 const PARAM_ROWS = [
@@ -307,6 +320,8 @@ export default {
             compassMessageNames: [],
             attitude: null,
             currentSource: null,
+            throttleSource: null,
+            armedSource: null,
             fitTypes: FIT_TYPES,
             yawSources: YAW_SOURCES,
             paramRows: PARAM_ROWS,
@@ -338,6 +353,17 @@ export default {
             return `${this.paramName(base, compassNumber)}_${axis}`
         },
         downloadParams () {
+            const { content, warnings } = this.paramsFile()
+            if (warnings.length > 0 &&
+                !window.confirm(`Warning:\n${warnings.join('\n')}\n\nSave parameters anyway?`)) {
+                return
+            }
+            const fileName = `${this.state.file}.params`
+            const file = new File([content], `${fileName}-compassfit.txt`, { type: 'text/plain' })
+            saveAs(file)
+        },
+        paramsFile () {
+            // params file content for the valid fits and the warnings to confirm before saving
             const lines = []
             const warnings = this.validIndices.flatMap(index => this.convergenceWarning(index) || [])
             for (const index of this.validIndices) {
@@ -367,9 +393,23 @@ export default {
 
             // Motor compensation type is shared by all compasses
             const motorCompType = motorFitted ? MOT_COMP_CURRENT : 0
+            if (this.currentWarning) {
+                lines.push(`# Motor compensation off: ${this.currentWarning}`)
+                this.compassParams.forEach((params, index) => {
+                    if (!this.isValidFit(index) && params.motor.some(v => v !== 0)) {
+                        for (const axis of AXES) {
+                            lines.push(`${this.fullParamName(`MOT_${axis}`, index + 1)},0`)
+                        }
+                        if (motorCompType !== oldMotorCompType) {
+                            warnings.push(`Compass ${index + 1} was not fitted and its motor compensation is ` +
+                                'turned off, which changes its field: fit it too')
+                        }
+                    }
+                })
+            }
             lines.push(`COMPASS_MOTCT,${motorCompType}`)
             const oldMotorCompType = this.parameters.COMPASS_MOTCT || 0
-            if (oldMotorCompType !== motorCompType) {
+            if (oldMotorCompType !== motorCompType && !this.currentWarning) {
                 this.compassParams.forEach((params, index) => {
                     if (!this.isValidFit(index) && params.motor.some(v => v !== 0)) {
                         warnings.push(`COMPASS_MOTCT changes from ${oldMotorCompType} to ${motorCompType}, ` +
@@ -382,20 +422,12 @@ export default {
                 lines.push('COMPASS_PMOT_EN,0')
             }
 
-            if (warnings.length > 0 &&
-                !window.confirm(`Warning:\n${warnings.join('\n')}\n\nSave parameters anyway?`)) {
-                return
-            }
-
-            let content = ''
-            content += `# Compass-fit params from file: ${this.state.file}\n`
-            content += `# Date: ${new Date()}\n`
-            content += `# Expected field yaw source: ${YAW_SOURCES[this.yawSource]}\n`
-            content += lines.join('\n') + '\n'
-
-            const fileName = `${this.state.file}.params`
-            const file = new File([content], `${fileName}-compassfit.txt`, { type: 'text/plain' })
-            saveAs(file)
+            const header = [
+                `# Compass-fit params from file: ${this.state.file}`,
+                `# Date: ${new Date()}`,
+                `# Expected field yaw source: ${YAW_SOURCES[this.yawSource]}`
+            ]
+            return { content: header.concat(lines).join('\n') + '\n', warnings }
         },
         plotRaw (instance) {
             this.state.plotOn = true
@@ -504,8 +536,8 @@ export default {
             // sends loadType messages for the compass, attitude and battery messages
             // of either log type, skipping the ones the log doesn't have
             const wanted = this.isTlog
-                ? ['RAW_IMU', 'SCALED_IMU2', 'SCALED_IMU3', 'ATTITUDE', 'SYS_STATUS']
-                : ['ATT', 'MAG', 'MAG2', 'MAG3', 'BAT']
+                ? ['RAW_IMU', 'SCALED_IMU2', 'SCALED_IMU3', 'ATTITUDE', 'SYS_STATUS', 'SERVO_OUTPUT_RAW']
+                : ['ATT', 'MAG', 'MAG2', 'MAG3', 'BAT', 'RCOU', 'ARM']
             // instanced types are listed as e.g. MAG[0], the worker loads all instances
             const available = Object.keys(this.state.messageTypes || {})
             const requiredTypes = available.length
@@ -528,9 +560,78 @@ export default {
             )
             this.attitude = this.extractAttitude()
             this.currentSource = this.extractCurrent()
-            if (!this.currentSource) {
+            this.throttleSource = this.extractThrottle()
+            this.armedSource = this.extractArmed()
+            if (!this.motorFitAllowed) {
                 this.fitMotor = false
             }
+        },
+        extractThrottle () {
+            // highest output (0 to 1) of the servo channels driving a motor or throttle
+            const output = this.isTlog ? this.state.messages.SERVO_OUTPUT_RAW : this.state.messages.RCOU
+            if (!output || !output.time_boot_ms) {
+                return null
+            }
+            const reversibleThrottle = 'CRUISE_SPEED' in this.parameters
+            const channels = []
+            for (let n = 1; n <= 32; n++) {
+                const values = output[this.isTlog ? `servo${n}_raw` : `C${n}`]
+                const servoFunction = this.parameters[`SERVO${n}_FUNCTION`]
+                if (!values || !MOTOR_SERVO_FUNCTIONS.has(servoFunction)) {
+                    continue
+                }
+                const param = (name, fallback) => {
+                    const value = this.parameters[`SERVO${n}_${name}`]
+                    return Number.isFinite(value) ? value : fallback
+                }
+                const reversible = THROTTLE_LR_SERVO_FUNCTIONS.has(servoFunction) ||
+                    (servoFunction === THROTTLE_SERVO_FUNCTION && reversibleThrottle)
+                channels.push({
+                    values, reversible, min: param('MIN', 1100), max: param('MAX', 1900), trim: param('TRIM', 1500)
+                })
+            }
+            if (channels.length === 0) {
+                return null
+            }
+            const level = (channel, pwm) => {
+                if (!(pwm > 0)) {
+                    return 0
+                }
+                const { min, max, trim, reversible } = channel
+                const value = !reversible
+                    ? (pwm - min) / (max - min)
+                    : pwm >= trim ? (pwm - trim) / (max - trim) : (trim - pwm) / (trim - min)
+                return Math.min(1, Math.max(0, value))
+            }
+            return Object.freeze({
+                name: this.isTlog ? 'SERVO_OUTPUT_RAW' : 'RCOU',
+                time: Array.from(output.time_boot_ms),
+                throttle: Array.from(output.time_boot_ms, (t, i) =>
+                    Math.max(...channels.map(channel => level(channel, channel.values[i]))))
+            })
+        },
+        extractArmed () {
+            // arming changes from dataflash ARM messages, null if unknown
+            const arm = this.state.messages.ARM
+            if (this.isTlog || !arm || !arm.time_boot_ms || !arm.ArmState) {
+                return null
+            }
+            return Object.freeze({ time: Array.from(arm.time_boot_ms), armed: Array.from(arm.ArmState, Boolean) })
+        },
+        armedAt (time) {
+            // armed state at each time from the arming changes, before the first
+            // change the opposite of it
+            const source = this.armedSource
+            if (!source || source.time.length === 0) {
+                return null
+            }
+            let j = -1
+            return time.map(t => {
+                while (j + 1 < source.time.length && source.time[j + 1] <= t) {
+                    j++
+                }
+                return j < 0 ? !source.armed[0] : source.armed[j]
+            })
         },
         extractAttitude () {
             // attitude in radians
@@ -723,6 +824,9 @@ export default {
         },
         runFit (instance) {
             const input = this.compassInputs[instance]
+            if (!this.motorFitAllowed) {
+                this.fitMotor = false
+            }
             let result
             if (!input || input.error) {
                 result = { ok: false, message: input ? input.error : 'No compass data' }
@@ -1096,6 +1200,33 @@ export default {
         motorCompType () {
             return this.parameters.COMPASS_MOTCT || 0
         },
+        currentCheck () {
+            // whether the battery current is plausible enough to fit motor compensation
+            const source = this.currentSource
+            if (!source) {
+                return null
+            }
+            const throttle = this.throttleSource
+            return Object.freeze({
+                ...assessCurrent({
+                    current: source.current,
+                    throttle: throttle ? interpolate(throttle.time, throttle.throttle, source.time) : null,
+                    armed: this.armedAt(source.time)
+                }),
+                name: source.name,
+                throttleName: throttle ? throttle.name : null
+            })
+        },
+        motorFitAllowed () {
+            return this.currentCheck !== null && this.currentCheck.usable
+        },
+        currentWarning () {
+            const check = this.currentCheck
+            if (!check || check.usable) {
+                return null
+            }
+            return `Battery current (${check.name}) looks wrong: ${check.reasons.join(', ')}`
+        },
         compassParams () {
             return this.compassData.map((message, index) => this.getCompassParams(index + 1))
         },
@@ -1129,6 +1260,12 @@ export default {
             }
             if (!this.attitude) {
                 notes.push('No attitude messages in log, fitting is not possible.')
+            }
+            if (this.currentWarning) {
+                const removed = this.motorCompType !== 0 && inputs.every(input => input.motorRemoved)
+                notes.push(`${this.currentWarning}. Motor compensation is not fitted and the params file turns it ` +
+                    'off (COMPASS_MOTCT 0, MOT 0)' +
+                    (removed ? ', the compensation applied in the log is still removed from the data.' : '.'))
             }
             inputs.forEach((input, index) => {
                 if (input.error) {

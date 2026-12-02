@@ -111,6 +111,68 @@ describe('MagFitTool existing calibration removal', () => {
     })
 })
 
+describe('MagFitTool battery current check', () => {
+    test('a negative current at trim throttle turns motor compensation off', () => {
+        const motor = [0.8, -0.3, 1.2]
+        const cal = { ...identityCalibration(), offsets: [10, -5, 20], motor, motorType: 2 }
+        const bogus = time.map(() => -133)
+        const logged = { x: [], y: [], z: [] }
+        for (let i = 0; i < N; i++) {
+            const v = applyCalibration({ x: [raw.x[i]], y: [raw.y[i]], z: [raw.z[i]] }, cal, [bogus[i]])
+            logged.x.push(v.x[0])
+            logged.y.push(v.y[0])
+            logged.z.push(v.z[0])
+        }
+        store.logType = 'bin'
+        store.params = new ParamSeeker([
+            [0, 'COMPASS_OFS_X', 10],
+            [0, 'CRUISE_SPEED', 2], [0, 'SERVO3_FUNCTION', 70], [0, 'SERVO3_TRIM', 1500],
+            ...['X', 'Y', 'Z'].map((axis, k) => [0, `COMPASS_MOT_${axis}`, motor[k]]),
+            [0, 'COMPASS_MOTCT', 2]
+        ])
+        /* eslint-disable camelcase */
+        store.messages = {
+            'MAG[0]': {
+                time_boot_ms: time,
+                MagX: logged.x,
+                MagY: logged.y,
+                MagZ: logged.z,
+                OfsX: time.map(() => 10),
+                OfsY: time.map(() => -5),
+                OfsZ: time.map(() => 20),
+                MOX: bogus.map(c => motor[0] * c),
+                MOY: bogus.map(c => motor[1] * c),
+                MOZ: bogus.map(c => motor[2] * c)
+            },
+            ATT: { time_boot_ms: time, Roll: time.map(() => 0), Pitch: time.map(() => 0), Yaw: time.map(() => 0) },
+            'BAT[0]': { time_boot_ms: time, Curr: bogus },
+            RCOU: { time_boot_ms: time, C3: time.map(() => 1500) }
+        }
+        /* eslint-enable camelcase */
+        const vm = makeTool()
+        vm.fitMotor = true
+        vm.computeData()
+        expect(vm.fitMotor).toBe(false)
+        expect(vm.motorFitAllowed).toBe(false)
+        expect(vm.throttleSource.throttle.every(t => t === 0)).toBe(true)
+        expect(vm.currentCheck.reasons).toEqual([
+            'negative (median -133.0 A)',
+            'constant (-133.0 to -133.0 A)',
+            'the motor output was zero for the whole log',
+            '133.0 A with the motors off'
+        ])
+        // the logged motor compensation is still removed
+        expectRaw(vm.compassInputs[0].raw)
+        expect(vm.calibrationNotes.join(' ')).toMatch(new RegExp('Battery current \\(BAT.Curr\\) looks wrong: ' +
+            'negative.*COMPASS_MOTCT 0, MOT 0\\), the compensation applied in the log is still removed'))
+        const { content, warnings } = vm.paramsFile()
+        expect(content).toMatch(/\n# Motor compensation off: Battery current \(BAT.Curr\) looks wrong: negative/)
+        expect(content).toMatch(/\nCOMPASS_MOT_X,0\nCOMPASS_MOT_Y,0\nCOMPASS_MOT_Z,0\nCOMPASS_MOTCT,0\n/)
+        expect(warnings).toEqual(['Compass 1 was not fitted and its motor compensation is turned off, ' +
+            'which changes its field: fit it too'])
+    })
+})
+
 describe('MagFitTool orientation check', () => {
     test('warns about a wrong external compass orientation and skips internal compasses', () => {
         const lat = 48.43

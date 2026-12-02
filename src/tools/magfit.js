@@ -40,6 +40,16 @@ export const PARAM_RANGES = {
 // COMPASS_MOTCT value for current based motor compensation
 export const MOT_COMP_CURRENT = 2
 
+// Battery current checks for current based motor compensation, which models
+// the field of the motor wiring: the current must be positive, vary, be small
+// with the motors off and follow the motor output
+const MAX_NEGATIVE_CURRENT = -1
+const MIN_CURRENT_SPREAD = 1
+const MAX_IDLE_CURRENT = 10
+const MIN_RUNNING_THROTTLE = 0.05
+const MIN_THROTTLE_SPREAD = 0.1
+const MIN_THROTTLE_CORRELATION = 0.3
+
 // Minimum variation of the expected field direction, in the direction it
 // varies least, for an iron fit. Below this (mostly level flight) the Z
 // diagonal can't be separated from the Z offset.
@@ -249,6 +259,81 @@ export function interpolate (times, values, queryTimes, period = null) {
         out[q] = v0 + ratio * delta
     }
     return out
+}
+
+function percentile (sorted, fraction) {
+    return sorted[Math.min(sorted.length - 1, Math.floor(fraction * sorted.length))]
+}
+
+function correlation (a, b) {
+    const n = a.length
+    const meanA = a.reduce((sum, v) => sum + v, 0) / n
+    const meanB = b.reduce((sum, v) => sum + v, 0) / n
+    let ab = 0
+    let aa = 0
+    let bb = 0
+    for (let i = 0; i < n; i++) {
+        ab += (a[i] - meanA) * (b[i] - meanB)
+        aa += (a[i] - meanA) ** 2
+        bb += (b[i] - meanB) ** 2
+    }
+    return aa > 0 && bb > 0 ? ab / Math.sqrt(aa * bb) : 0
+}
+
+// Whether a battery current can be used to fit current based motor
+// compensation. current is in amps, throttle (motor output, 0 to 1) and armed
+// (booleans) are at the same samples, either may be null if unknown. Returns
+// { usable, reasons, median, low, high, correlation } where reasons say why
+// it can't be used, low and high are the 5th and 95th percentiles and
+// correlation is that with the throttle (null if it can't be computed).
+export function assessCurrent ({ current, throttle = null, armed = null }) {
+    const indices = [...current.keys()].filter(i => Number.isFinite(current[i]) &&
+        (!throttle || Number.isFinite(throttle[i])))
+    const result = { usable: false, reasons: [], median: NaN, low: NaN, high: NaN, correlation: null }
+    if (indices.length < MIN_SAMPLES) {
+        result.reasons.push(`only ${indices.length} current samples`)
+        return result
+    }
+    const amps = indices.map(i => current[i])
+    const sorted = [...amps].sort((a, b) => a - b)
+    result.median = percentile(sorted, 0.5)
+    result.low = percentile(sorted, 0.05)
+    result.high = percentile(sorted, 0.95)
+    const format = value => value.toFixed(1)
+    if (result.median < MAX_NEGATIVE_CURRENT) {
+        result.reasons.push(`negative (median ${format(result.median)} A)`)
+    }
+    if (result.high - result.low < MIN_CURRENT_SPREAD) {
+        result.reasons.push(`constant (${format(result.low)} to ${format(result.high)} A)`)
+    }
+
+    const isArmed = i => !armed || armed[i] !== false
+    const running = i => isArmed(i) && (!throttle || throttle[i] >= MIN_RUNNING_THROTTLE)
+    const off = indices.filter(i => !running(i))
+    if (off.length === indices.length) {
+        result.reasons.push(armed && indices.every(i => !isArmed(i))
+            ? 'the vehicle was not armed during the log'
+            : 'the motor output was zero for the whole log')
+    }
+    if (off.length >= MIN_SAMPLES) {
+        const idle = off.map(i => Math.abs(current[i])).sort((a, b) => a - b)
+        const idleMedian = percentile(idle, 0.5)
+        if (idleMedian > MAX_IDLE_CURRENT) {
+            result.reasons.push(`${format(idleMedian)} A with the motors off`)
+        }
+    }
+    if (throttle) {
+        const outputs = indices.map(i => throttle[i])
+        const sortedOutputs = [...outputs].sort((a, b) => a - b)
+        if (percentile(sortedOutputs, 0.95) - percentile(sortedOutputs, 0.05) >= MIN_THROTTLE_SPREAD) {
+            result.correlation = correlation(amps, outputs)
+            if (result.correlation < MIN_THROTTLE_CORRELATION) {
+                result.reasons.push(`does not follow the motor output (correlation ${result.correlation.toFixed(2)})`)
+            }
+        }
+    }
+    result.usable = result.reasons.length === 0
+    return result
 }
 
 // Body to earth rotation matrix, same convention as Matrix3.fromEuler
