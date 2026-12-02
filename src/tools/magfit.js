@@ -1331,6 +1331,20 @@ function transpose3 (m) {
     return [0, 1, 2].map(i => [0, 1, 2].map(j => m[j][i]))
 }
 
+// A body frame field, with the calibration removed, rotated by the firmware
+// with rotation from, as it would be with rotation to instead. The firmware
+// applies the calibration after rotating, so the result can be fitted for to.
+export function reorientField (field, from, to) {
+    const fromMatrix = rotationMatrix(from)
+    const toMatrix = rotationMatrix(to)
+    if (fromMatrix === null || toMatrix === null) {
+        return null
+    }
+    const m = [0, 1, 2].map(i => [0, 1, 2].map(j =>
+        toMatrix[i][0] * fromMatrix[j][0] + toMatrix[i][1] * fromMatrix[j][1] + toMatrix[i][2] * fromMatrix[j][2]))
+    return rotateField(field, m)
+}
+
 // Check a compass orientation, like WebTools MAGFit: the raw field is rotated
 // back into the sensor frame, then for each rotation of CHECKED_ROTATIONS
 // (and the logged one) rotated into the body frame and fitted with offsets

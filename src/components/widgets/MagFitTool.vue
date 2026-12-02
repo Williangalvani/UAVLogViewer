@@ -64,6 +64,16 @@
                   </td>
                 </tr>
                 <tr>
+                  <td>Orientation</td>
+                  <td>
+                    <label title="Fit compasses whose orientation looks wrong with the suggested one, which the params
+file then sets. Otherwise fit with the logged orientation.">
+                      <input type="checkbox" v-model="useSuggestedOrientation">
+                      fit with suggested orientations
+                    </label>
+                  </td>
+                </tr>
+                <tr>
                   <td>Expected yaw</td>
                   <td>
                     <select v-model="yawSource"
@@ -87,7 +97,8 @@ Attitude: logged EKF yaw, which was itself estimated using the compass.">
                       <th>ofsz</th>
                       <th>scale</th>
                       <th title="Sensor rotation: COMPASS_ORIENTx for an external compass, an internal compass is
-rotated with the board by AHRS_ORIENTATION. External compass orientations are checked when fitting.">orient</th>
+rotated with the board by AHRS_ORIENTATION. Orientations are checked when fitting, internal ones need stronger
+evidence to be reported as wrong.">orient</th>
                       <th title="Fraction of all vehicle orientations (including upside down) present in the log,
 greater than 30% is good and is needed to fit iron. Samples are weighted so every orientation counts the
 same.">coverage</th>
@@ -259,6 +270,7 @@ import {
     fitCalibration,
     interpolate,
     removeCalibration,
+    reorientField,
     rotationName,
     scaleValid,
     weightedRms
@@ -332,6 +344,7 @@ export default {
             paramRows: PARAM_ROWS,
             fitType: 'offsets',
             fitMotor: false,
+            useSuggestedOrientation: true,
             yawSource: 'mag',
             fits: [],
             orientationChecks: [],
@@ -373,7 +386,7 @@ export default {
             const warnings = this.validIndices.flatMap(index => this.convergenceWarning(index) || [])
             for (const index of this.validIndices) {
                 const suggestion = this.orientationSuggestion(index)
-                if (suggestion !== null) {
+                if (suggestion !== null && this.fits[index].rotation !== suggestion) {
                     warnings.push(`Compass ${index + 1} orientation looks wrong (should it be ` +
                         `${rotationName(suggestion)}?), its fit is for the logged orientation`)
                 }
@@ -390,6 +403,14 @@ export default {
                 const source = [this.compassMessageNames[index], ...this.compassDeviceDetails(index)].join(', ')
                 lines.push(`# Compass ${compassNumber} (${source}): ` +
                     `${this.fitDescription(fit)}, error ${this.formatComparison(index)} mGauss`)
+                if (fit.rotation !== null) {
+                    const params = this.orientationParams(compassNumber)
+                    lines.push(`# Orientation ${rotationName(params.rotation)} (${params.rotationParam}) looks ` +
+                        `wrong, fitted with ${rotationName(fit.rotation)}`)
+                    for (const [name, value] of this.orientationRemedy(index, fit.rotation)) {
+                        lines.push(`${name},${value}`)
+                    }
+                }
                 for (const row of PARAM_ROWS) {
                     lines.push(`${this.fullParamName(row.key, compassNumber)},${formatParamValue(row.value(fit.cal))}`)
                 }
@@ -828,10 +849,16 @@ export default {
             }
         },
         runFit (instance) {
-            const input = this.compassInputs[instance]
             if (!this.motorFitAllowed) {
                 this.fitMotor = false
             }
+            const check = this.orientationChecks[instance]
+            if (!check || check.yawSource !== this.yawSource || check.earthField !== this.earthField) {
+                this.runOrientationCheck(instance)
+            }
+            const suggestion = this.orientationSuggestion(instance)
+            const rotation = this.useSuggestedOrientation && suggestion !== null ? suggestion : null
+            const input = this.orientedInput(instance, rotation)
             let result
             if (!input || input.error) {
                 result = { ok: false, message: input ? input.error : 'No compass data' }
@@ -854,16 +881,23 @@ export default {
                 ...result,
                 fitType: this.fitType,
                 fitMotor: this.fitMotor,
-                yawSource: this.yawSource
+                yawSource: this.yawSource,
+                rotation
             }))
             if (result.ok) {
                 this.addFittedMessage(instance, result.cal)
                 this.residualInstance = instance
             }
-            const check = this.orientationChecks[instance]
-            if (!check || check.yawSource !== this.yawSource || check.earthField !== this.earthField) {
-                this.runOrientationCheck(instance)
+        },
+        orientedInput (index, rotation) {
+            // compass input with the raw field as the firmware would give it with
+            // rotation (as set by orientationRemedy()), null for the logged one
+            const input = this.compassInputs[index]
+            if (rotation === null || !input || input.raw === null) {
+                return input
             }
+            const params = this.orientationParams(index + 1)
+            return Object.freeze({ ...input, raw: reorientField(input.raw, params.rotation, rotation) })
         },
         externalParamName (compassNumber) {
             // COMPASS_EXTERNx, EXTERNAL for the first compass
@@ -1027,7 +1061,7 @@ export default {
         },
         addFittedMessage (instance, cal) {
             // expose the re-calibrated field as a MAGFIT<n> message for plotting
-            const input = this.compassInputs[instance]
+            const input = this.fitInputs[instance]
             const corrected = applyCalibration(input.raw, cal, input.current)
             const messageName = 'MAGFIT' + instance
             this.state.messages[messageName] = {
@@ -1091,6 +1125,9 @@ export default {
             let description = FIT_TYPES[fit.fitType]
             if (fit.fitMotor) {
                 description += ' + motor'
+            }
+            if (fit.rotation !== null) {
+                description += `, orientation ${rotationName(fit.rotation)}`
             }
             if (fit.yawSource !== this.yawSource) {
                 description += ` (fitted with ${YAW_SOURCES[fit.yawSource].toLowerCase()})`
@@ -1253,6 +1290,11 @@ export default {
         compassInputs () {
             return this.compassData.map((message, index) => this.prepareCompass(message, index))
         },
+        fitInputs () {
+            // compass inputs in the orientation of their fit
+            return this.compassInputs.map((input, index) =>
+                this.orientedInput(index, this.isFitted(index) ? this.fits[index].rotation : null))
+        },
         calibrationNotes () {
             // explain how the existing calibration was removed and what may be wrong with it
             const notes = []
@@ -1312,7 +1354,7 @@ export default {
             if (!this.earthField) {
                 return []
             }
-            return this.compassInputs.map(input => input.raw === null
+            return this.fitInputs.map(input => input.raw === null
                 ? null
                 : Object.freeze(fieldBins({
                     ...input, earthField: this.earthField, yawSource: this.yawSource, maxSamples: this.maxFitSamples
@@ -1340,7 +1382,7 @@ export default {
             if (!this.earthField) {
                 return []
             }
-            return this.compassInputs.map((input, index) => {
+            return this.fitInputs.map((input, index) => {
                 const fit = this.fits[index]
                 if (!fit || !fit.ok) {
                     return null
@@ -1411,8 +1453,10 @@ export default {
                     `${rotationName(check.orientation)}, should be ${rotationName(check.suggestion)}? ` +
                     `(cost ratio ${this.formatCostRatio(check.costRatio)}, ` +
                     `offsets fit error ${check.loggedRmsError.toFixed(0)} → ` +
-                    `${check.results[0].rmsError.toFixed(0)} mGauss${yawNote}). Suggested ${remedy}, ` +
-                    'then calibrate again: fits here use the logged orientation.']
+                    `${check.results[0].rmsError.toFixed(0)} mGauss${yawNote}). Suggested ${remedy}` +
+                    (this.useSuggestedOrientation
+                        ? ': fits here use it and the params file sets it.'
+                        : ', then calibrate again: fits here use the logged orientation.')]
             })
         },
         fitWarnings () {

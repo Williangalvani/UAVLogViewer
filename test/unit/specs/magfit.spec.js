@@ -23,6 +23,7 @@ import {
     NUM_BINS,
     rangeViolations,
     removeCalibration,
+    reorientField,
     rotationMatrix,
     rotationName,
     ROTATIONS,
@@ -866,6 +867,26 @@ describe('orientation', () => {
         const strong = checkOrientation({ ...tilted, earthField: EARTH_FIELD, orientation: 8, minCostRatio })
         expect(strong.costRatio).toBeGreaterThan(INTERNAL_ORIENTATION_COST_RATIO)
         expect(strong.suggestion).toBe(12)
+    })
+
+    test('reorientField gives the field the firmware would with another rotation', () => {
+        const sensor = { x: [1, 0.2], y: [2, -0.5], z: [3, 0.7] }
+        const rotated = rotation => {
+            const m = rotationMatrix(rotation)
+            return {
+                x: sensor.x.map((x, i) => m[0][0] * x + m[0][1] * sensor.y[i] + m[0][2] * sensor.z[i]),
+                y: sensor.x.map((x, i) => m[1][0] * x + m[1][1] * sensor.y[i] + m[1][2] * sensor.z[i]),
+                z: sensor.x.map((x, i) => m[2][0] * x + m[2][1] * sensor.y[i] + m[2][2] * sensor.z[i])
+            }
+        }
+        for (const [from, to] of [[12, 8], [0, 10], [8, 8], [37, 2]]) {
+            const field = reorientField(rotated(from), from, to)
+            const expected = rotated(to)
+            for (const axis of ['x', 'y', 'z']) {
+                expectClose(field[axis], expected[axis], 1e-12)
+            }
+        }
+        expect(reorientField(sensor, 101, 0)).toBe(null)
     })
 
     test('custom rotations are not checked', () => {

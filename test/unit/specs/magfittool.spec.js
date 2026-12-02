@@ -249,10 +249,29 @@ describe('MagFitTool orientation check', () => {
         expect(vm.orientationWarnings.length).toBe(2)
         expect(vm.orientationWarnings[0]).toMatch(new RegExp('^Compass 1 possible incorrect orientation ' +
             '\\(internal, board\\): 8:Roll180, should be 10:Yaw90Roll180\\? \\(cost ratio [^,]+, offsets fit error ' +
-            '\\d+ → \\d mGauss\\)\\. Suggested COMPASS_EXTERNAL 2 and COMPASS_ORIENT 10,'))
+            '\\d+ → \\d mGauss\\)\\. Suggested COMPASS_EXTERNAL 2 and COMPASS_ORIENT 10: fits here use it'))
         expect(vm.orientationWarnings[1]).toMatch(new RegExp('^Compass 2 possible incorrect orientation: ' +
             '12:Pitch180, should be 8:Roll180\\? \\(cost ratio [^,]+, offsets fit error \\d+ → \\d mGauss\\)\\. ' +
-            'Suggested COMPASS_ORIENT2 8,'))
+            'Suggested COMPASS_ORIENT2 8: fits here use it and the params file sets it\\.$'))
+
+        // the fits use the suggested orientations
+        expect(vm.fits.map(fit => fit.rotation)).toEqual([10, 8, null])
+        vm.postErrors.forEach(post => expect(post.rms).toBeLessThan(5))
+        const { content, warnings } = vm.paramsFile()
+        expect(warnings).toEqual([])
+        expect(content).toMatch(new RegExp('\n# Compass 1 \\(RAW_IMU\\): Offsets, orientation 10:Yaw90Roll180, error ' +
+            '\\d+\\.\\d → \\d\\.\\d mGauss\n# Orientation 8:Roll180 \\(AHRS_ORIENTATION\\) looks wrong, fitted with ' +
+            '10:Yaw90Roll180\nCOMPASS_EXTERNAL,2\nCOMPASS_ORIENT,10\nCOMPASS_OFS_X,'))
+        expect(content).toMatch(new RegExp('\n# Orientation 12:Pitch180 \\(COMPASS_ORIENT2\\) looks wrong, fitted ' +
+            'with 8:Roll180\nCOMPASS_ORIENT2,8\nCOMPASS_OFS2_X,'))
+        expect(content).not.toMatch(/ORIENT3|EXTERN3/)
+
+        // or the logged ones
+        vm.useSuggestedOrientation = false
+        vm.runFit(1)
+        expect(vm.fits[1].rotation).toBe(null)
+        expect(vm.postErrors[1].rms).toBeGreaterThan(100)
+        expect(vm.orientationWarnings[1]).toMatch(/Suggested COMPASS_ORIENT2 8, then calibrate again/)
         store.trajectories = {}
     })
 })
