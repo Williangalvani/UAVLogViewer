@@ -276,6 +276,94 @@ describe('MagFitTool orientation check', () => {
     })
 })
 
+describe('MagFitTool params file', () => {
+    const lat = 48.43
+    const lon = -123.37
+    const devids = [1122353, 1245450, 1580553]
+
+    // tlog of three compasses logging the earth field with noise, offsets fits
+    function fitted (noise, priorities) {
+        const n = 1500
+        const sampleTime = [...Array(n).keys()].map(i => i * 100)
+        let state = 7
+        const random = () => {
+            state = (state * 1664525 + 1013904223) % 4294967296
+            return state / 4294967296 * 2 - 1
+        }
+        const roll = sampleTime.map(() => random() * Math.PI / 3)
+        const pitch = sampleTime.map(() => random() * Math.PI / 3)
+        const yaw = sampleTime.map(() => random() * Math.PI)
+        const body = expectedFromYaw(earthFieldNED(lat, lon), roll, pitch, yaw)
+        const field = sigma => ({
+            xmag: body.x.map(v => v + sigma * random()),
+            ymag: body.y.map(v => v + sigma * random()),
+            zmag: body.z.map(v => v + sigma * random())
+        })
+        store.logType = 'tlog'
+        store.params = new ParamSeeker([
+            ...devids.flatMap((devid, k) => [
+                [0, k === 0 ? 'COMPASS_DEV_ID' : `COMPASS_DEV_ID${k + 1}`, devid],
+                [0, k === 0 ? 'COMPASS_USE' : `COMPASS_USE${k + 1}`, 1],
+                [0, `COMPASS_PRIO${k + 1}_ID`, priorities[k]]
+            ]),
+            [0, 'COMPASS_EXTERNAL', 1], [0, 'COMPASS_EXTERN2', 0], [0, 'COMPASS_EXTERN3', 1]
+        ])
+        store.trajectories = { GLOBAL_POSITION_INT: { trajectory: [[lon, lat, 0]] } }
+        /* eslint-disable camelcase */
+        store.messages = {
+            RAW_IMU: { time_boot_ms: sampleTime, ...field(noise[0]) },
+            SCALED_IMU2: { time_boot_ms: sampleTime, ...field(noise[1]) },
+            SCALED_IMU3: { time_boot_ms: sampleTime, ...field(noise[2]) },
+            ATTITUDE: { time_boot_ms: sampleTime, roll, pitch, yaw }
+        }
+        /* eslint-enable camelcase */
+        store.messageTypes = {}
+        Vue.prototype.$eventHub = new Vue()
+        const vm = makeTool()
+        vm.fitType = 'offsets'
+        vm.runFit(0)
+        vm.runFit(1)
+        vm.runFit(2)
+        return vm
+    }
+
+    afterEach(() => {
+        store.trajectories = {}
+    })
+
+    test('is keyed to the slots and devices of the log, disabling a bad compass', () => {
+        const vm = fitted([4, 4, 300], devids)
+        const { content, warnings } = vm.paramsFile()
+        expect(content).toMatch(new RegExp('\n# The values are per compass slot, for the compasses of the log:\n' +
+            '#   Compass 1: COMPASS_DEV_ID 1122353 \\(0x112031\\) RM3100 \\(I2C6 0x20, external\\)\n' +
+            '#   Compass 2: COMPASS_DEV_ID2 1245450 \\(0x13010A\\) MMC5983 \\(SPI1 dev 1, internal\\)\n' +
+            '#   Compass 3: COMPASS_DEV_ID3 1580553 \\(0x181E09\\) IIS2MDC \\(I2C1 0x1E, external\\)\n' +
+            '# Only load them if COMPASS_DEV_IDx on the vehicle are the same'))
+        expect(content).not.toMatch(/^COMPASS_DEV_ID/m)
+        expect(content).toMatch(new RegExp('\nCOMPASS_PRIO1_ID,1122353\nCOMPASS_PRIO2_ID,1245450\n' +
+            'COMPASS_PRIO3_ID,1580553\n'))
+        expect(content).toMatch(/\n# Compass 1: error \d\.\d mGauss \(after the fit\), used for yaw\nCOMPASS_USE,1\n/)
+        expect(content).toMatch(/\nCOMPASS_USE2,1\n/)
+        expect(content).toMatch(/\n# Compass 3: error \d{3}\.\d mGauss \(after the fit\), over 50: not used for yaw\n/)
+        expect(content).toMatch(/\nCOMPASS_USE3,0\n$/)
+        expect(warnings).toEqual([expect.stringMatching(/^Compass 3: error \d+\.\d mGauss after the fit is over 50, the params file sets COMPASS_USE3 0$/)])
+    })
+
+    test('COMPASS_USEx follow the priorities, which are kept if not in slot order', () => {
+        // compass 3 has the first priority
+        const vm = fitted([4, 4, 300], [devids[2], devids[0], devids[1]])
+        expect([0, 1, 2].map(index => vm.priorityNumber(index))).toEqual([2, 3, 1])
+        const { content, warnings } = vm.paramsFile()
+        expect(content).not.toMatch(/^COMPASS_PRIO/m)
+        expect(content).toMatch(/\n# COMPASS_PRIOx_ID not changed, they are not in the slot order of the log\n/)
+        expect(content).toMatch(/\nCOMPASS_USE2,1\n.*\nCOMPASS_USE3,1\n.*\nCOMPASS_USE,0\n$/)
+        expect(warnings).toContain('COMPASS_PRIOx_ID are not in the slot order of the log, the compasses may be ' +
+            'reordered at the next boot: check COMPASS_DEV_IDx before loading')
+        expect(warnings).toContain(vm.useWarning(2))
+        expect(vm.useWarning(2)).toMatch(/sets COMPASS_USE 0$/)
+    })
+})
+
 describe('MagFitTool layout', () => {
     test('pane is capped to the window from its current position', () => {
         const vm = new (Vue.extend(MagFitTool))({ propsData: { resizeable: false } })

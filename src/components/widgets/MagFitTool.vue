@@ -296,6 +296,15 @@ const AXES = ['X', 'Y', 'Z']
 // COMPASS_EXTERNx value making the firmware treat a compass as external
 const FORCED_EXTERNAL = 2
 
+// Numbers of the COMPASS_PRIOx_ID and COMPASS_USEx priorities
+const PRIORITY_NUMBERS = [1, 2, 3]
+
+// A compass is not used for yaw if its error (after the fit) is over both of
+// these: in mGauss (about 5 degrees of heading at 550 mGauss) and relative to
+// the best fitted compass
+const MAX_GOOD_ERROR = 50
+const MAX_ERROR_RATIO = 2.5
+
 const range = (first, last) => Array.from({ length: last - first + 1 }, (v, i) => first + i)
 
 // SERVOn_FUNCTION values of outputs driving a motor: throttle, throttle
@@ -423,6 +432,7 @@ export default {
 
             // Motor compensation type is shared by all compasses
             const motorCompType = motorFitted ? MOT_COMP_CURRENT : 0
+            const oldMotorCompType = this.parameters.COMPASS_MOTCT || 0
             if (this.currentWarning) {
                 lines.push(`# Motor compensation off: ${this.currentWarning}`)
                 this.compassParams.forEach((params, index) => {
@@ -438,7 +448,6 @@ export default {
                 })
             }
             lines.push(`COMPASS_MOTCT,${motorCompType}`)
-            const oldMotorCompType = this.parameters.COMPASS_MOTCT || 0
             if (oldMotorCompType !== motorCompType && !this.currentWarning) {
                 this.compassParams.forEach((params, index) => {
                     if (!this.isValidFit(index) && params.motor.some(v => v !== 0)) {
@@ -451,13 +460,78 @@ export default {
                 // per-motor compensation replaces COMPASS_MOT on the first compass
                 lines.push('COMPASS_PMOT_EN,0')
             }
+            lines.push(...this.priorityLines(warnings), ...this.useLines())
 
             const header = [
                 `# Compass-fit params from file: ${this.state.file}`,
                 `# Date: ${new Date()}`,
-                `# Expected field yaw source: ${YAW_SOURCES[this.yawSource]}`
+                `# Expected field yaw source: ${YAW_SOURCES[this.yawSource]}`,
+                '# The values are per compass slot, for the compasses of the log:',
+                ...this.compassData.map((message, index) => {
+                    const device = this.compassDeviceLabel(index)
+                    return `#   Compass ${index + 1}: ${this.compassDeviceTitle(index)}${device ? ' ' + device : ''}`
+                }),
+                '# Only load them if COMPASS_DEV_IDx on the vehicle are the same, otherwise they apply to the',
+                '# wrong compasses'
             ]
             return { content: header.concat(lines).join('\n') + '\n', warnings }
+        },
+        priorityNumber (index) {
+            // COMPASS_USEx and COMPASS_PRIOx_ID are per priority, not per slot: the
+            // priority of this compass (from 1), null if it has none
+            const names = PRIORITY_NUMBERS.map(k => `COMPASS_PRIO${k}_ID`)
+            if (!names.some(name => name in this.parameters)) {
+                return index + 1
+            }
+            const devid = this.parameters[this.paramName('DEV_ID', index + 1)]
+            const k = devid ? names.findIndex(name => this.parameters[name] === devid) : -1
+            return k < 0 ? null : k + 1
+        },
+        priorityLines (warnings) {
+            // The firmware reorders the slots by COMPASS_PRIOx_ID at boot (moving the
+            // calibration with each compass). If the priorities are in slot order,
+            // write them again so a pending change can't reorder the compasses and
+            // the per priority COMPASS_USEx apply to the intended ones.
+            const priorities = PRIORITY_NUMBERS.filter(k => `COMPASS_PRIO${k}_ID` in this.parameters)
+            if (priorities.length === 0) {
+                return []
+            }
+            const slotOrder = priorities.every(k =>
+                this.parameters[`COMPASS_PRIO${k}_ID`] === (this.parameters[this.paramName('DEV_ID', k)] || 0))
+            if (!slotOrder) {
+                warnings.push('COMPASS_PRIOx_ID are not in the slot order of the log, the compasses may be ' +
+                    'reordered at the next boot: check COMPASS_DEV_IDx before loading')
+                return ['# COMPASS_PRIOx_ID not changed, they are not in the slot order of the log']
+            }
+            return [
+                '# Compass priorities as in the log (the slot order), so a pending change can\'t reorder the slots',
+                ...priorities.map(k => `COMPASS_PRIO${k}_ID,${this.parameters[`COMPASS_PRIO${k}_ID`]}`)
+            ]
+        },
+        useLines () {
+            const lines = []
+            this.useRecommendations.forEach((recommendation, index) => {
+                if (!recommendation) {
+                    return
+                }
+                const { name, value, error, limit, fitted } = recommendation
+                const what = fitted ? 'after the fit' : 'not fitted'
+                lines.push(`# Compass ${index + 1}: error ${error.toFixed(1)} mGauss (${what}), ` +
+                    (value === 0 && recommendation.logged !== 0
+                        ? `over ${limit.toFixed(0)}: not used for yaw`
+                        : value === 0 ? 'not used for yaw as in the log' : 'used for yaw'))
+                lines.push(`${name},${value}`)
+            })
+            return lines
+        },
+        useWarning (index) {
+            const recommendation = this.useRecommendations[index]
+            if (!recommendation || recommendation.value !== 0 || recommendation.logged === 0) {
+                return null
+            }
+            return `Compass ${index + 1}: error ${recommendation.error.toFixed(1)} mGauss ` +
+                `${recommendation.fitted ? 'after the fit' : 'with the existing calibration (not fitted)'} is over ` +
+                `${recommendation.limit.toFixed(0)}, the params file sets ${recommendation.name} 0`
         },
         plotRaw (instance) {
             this.state.plotOn = true
@@ -1493,6 +1567,31 @@ export default {
         fitWarnings () {
             return this.validIndices.flatMap(index => [this.convergenceWarning(index) || [], this.rangeWarnings(index)])
                 .flat()
+                .concat(this.compassInputs.map((input, index) => this.useWarning(index)).filter(warning => warning))
+        },
+        useRecommendations () {
+            // COMPASS_USEx for each compass from its error after the fit (or with the
+            // existing calibration if not fitted), none before any valid fit. The
+            // best fitted compass is always used.
+            const errors = this.compassInputs.map((input, index) => this.isValidFit(index)
+                ? this.errorComparison[index]?.after
+                : this.preErrors[index]?.rms)
+            const fitted = this.validIndices.map(index => errors[index]).filter(Number.isFinite)
+            if (fitted.length === 0) {
+                return []
+            }
+            const limit = Math.max(MAX_GOOD_ERROR, MAX_ERROR_RATIO * Math.min(...fitted))
+            return this.compassInputs.map((input, index) => {
+                const priority = this.priorityNumber(index)
+                const name = priority === null ? null : this.paramName('USE', priority)
+                const logged = this.parameters[name]
+                const error = errors[index]
+                if (name === null || !Number.isFinite(logged) || !Number.isFinite(error)) {
+                    return null
+                }
+                const fitted = this.isValidFit(index)
+                return { name, logged, value: error > limit ? 0 : logged, error, limit, fitted }
+            })
         },
         residualPlot () {
             // per-sample field error of the existing and new calibration, bucket averaged
