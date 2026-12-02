@@ -259,9 +259,9 @@ describe('MagFitTool orientation check', () => {
         vm.postErrors.forEach(post => expect(post.rms).toBeLessThan(5))
         const { content, warnings } = vm.paramsFile()
         expect(warnings).toEqual([])
-        expect(content).toMatch(new RegExp('\n# Compass 1 \\(RAW_IMU\\): Offsets, orientation 10:Yaw90Roll180, error ' +
-            '\\d+\\.\\d → \\d\\.\\d mGauss\n# Orientation 8:Roll180 \\(AHRS_ORIENTATION\\) looks wrong, fitted with ' +
-            '10:Yaw90Roll180\nCOMPASS_EXTERNAL,2\nCOMPASS_ORIENT,10\nCOMPASS_OFS_X,'))
+        expect(content).toMatch(new RegExp('\n# Compass 1 \\(RAW_IMU\\): Offsets \\(auto\\), orientation ' +
+            '10:Yaw90Roll180, error \\d+\\.\\d → \\d\\.\\d mGauss\n# Orientation 8:Roll180 \\(AHRS_ORIENTATION\\) ' +
+            'looks wrong, fitted with 10:Yaw90Roll180\nCOMPASS_EXTERNAL,2\nCOMPASS_ORIENT,10\nCOMPASS_OFS_X,'))
         expect(content).toMatch(new RegExp('\n# Orientation 12:Pitch180 \\(COMPASS_ORIENT2\\) looks wrong, fitted ' +
             'with 8:Roll180\nCOMPASS_ORIENT2,8\nCOMPASS_OFS2_X,'))
         expect(content).not.toMatch(/ORIENT3|EXTERN3/)

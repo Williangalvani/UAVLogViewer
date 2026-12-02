@@ -14,27 +14,44 @@
 // scale, motor: [3] }. Angles are in radians and fields in mGauss.
 
 export const FIT_TYPES = {
+    auto: 'Auto (simplest good fit)',
     offsets: 'Offsets',
     scale: 'Offsets and scale',
     iron: 'Offsets and iron'
 }
+
+// The fit types an auto fit tries, from the fewest parameters. One with more
+// is only chosen if it reduces the error by more than AUTO_FIT_IMPROVEMENT.
+export const AUTO_FIT_TYPES = ['offsets', 'scale', 'iron']
+export const AUTO_FIT_IMPROVEMENT = 0.1
 
 export const YAW_SOURCES = {
     mag: 'Compass (tilt compensated)',
     att: 'Attitude (EKF) yaw'
 }
 
+// The firmware only applies COMPASS_SCALE within [1/1.5, 1.5], the range its
+// compass calibrator sets it in (COMPASS_MAX_SCALE_FACTOR)
+const MAX_SCALE_FACTOR = 1.5
+
 // Fits with any parameter outside of these (open) ranges are invalid. Offsets
-// to scale are the WebTools MAGFit limits, motor is the COMPASS_MOT_* param
-// range. All are inside the firmware limits: |OFS| < COMPASS_OFFS_MAX (default
-// 1800), the compass calibrator accepts DIA in (0.2, 5) and |ODI| < 1, and
-// SCALE is only applied within [1/1.5, 1.5].
+// to off-diagonals are the WebTools MAGFit limits, scale the range the firmware
+// applies and motor the COMPASS_MOT_* param range. All are inside the firmware
+// limits: |OFS| < COMPASS_OFFS_MAX (default 1800) and the compass calibrator
+// accepts DIA in (0.2, 5) and |ODI| < 1.
 export const PARAM_RANGES = {
     offsets: [-1500, 1500],
     diagonals: [0.8, 1.2],
     offDiagonals: [-0.2, 0.2],
-    scale: [0.8, 1.2],
+    scale: [1 / MAX_SCALE_FACTOR, MAX_SCALE_FACTOR],
     motor: [-1000, 1000]
+}
+
+// Valid fits with a parameter outside of these (open) ranges get a warning:
+// a scale correction of more than 20% (the DIA limit) is unusual for a
+// sensor, it can also come from a local field that differs from the model
+export const PARAM_WARNING_RANGES = {
+    scale: [0.8, 1.2]
 }
 
 // COMPASS_MOTCT value for current based motor compensation
@@ -61,7 +78,6 @@ export const MIN_IRON_EXCITATION = 0.05
 // determined.
 export const MIN_IRON_COVERAGE = 0.3
 
-const MAX_SCALE_FACTOR = 1.5
 const MIN_SAMPLES = 30
 const MIN_CURRENT_RANGE = 0.5
 const AXES = ['x', 'y', 'z']
@@ -1010,7 +1026,7 @@ export function fitSuitability ({
     const binYaws = binningYaws({ raw, roll, pitch, yaw, earthField, yawSource, maxSamples })
     const selection = selectFitSamples({ raw, roll, pitch, yaw, earthField, yawSource, maxSamples, binYaws })
     const blockers = {}
-    for (const fitType of Object.keys(FIT_TYPES)) {
+    for (const fitType of AUTO_FIT_TYPES) {
         blockers[fitType] = fitBlocker(selection, fitType, false)
     }
     let currentRange = 0
@@ -1053,14 +1069,45 @@ export function fitSuitability ({
 // weights.
 //
 // Returns { ok: false, message } if no fit is possible, otherwise { ok: true,
-// valid, violations, cal, ... } where valid is false if any param is outside
-// PARAM_RANGES (listed in violations).
-export function fitCalibration ({
+// fitType, valid, violations, warnings, cal, ... } where valid is false if
+// any param is outside PARAM_RANGES (listed in violations) and warnings lists
+// those outside PARAM_WARNING_RANGES.
+//
+// fitType 'auto' fits each of AUTO_FIT_TYPES and returns the chosen fit, with
+// fitType set to its type and candidates: [{ fitType, ok, valid, rmsError,
+// message }] for all of them. Without a valid fit it returns the simplest one
+// that succeeded (or the first failure).
+export function fitCalibration (options) {
+    if (options.fitType !== 'auto') {
+        return fitOne(options)
+    }
+    const results = AUTO_FIT_TYPES.map(fitType => fitOne({ ...options, fitType }))
+    let chosen = null
+    for (const result of results) {
+        if (result.ok && result.valid &&
+            (chosen === null || result.rmsError < (1 - AUTO_FIT_IMPROVEMENT) * chosen.rmsError)) {
+            chosen = result
+        }
+    }
+    if (chosen === null) {
+        chosen = results.find(result => result.ok) || results[0]
+    }
+    const candidates = results.map((result, k) => ({
+        fitType: AUTO_FIT_TYPES[k],
+        ok: result.ok,
+        valid: Boolean(result.valid),
+        rmsError: result.ok ? result.rmsError : NaN,
+        message: result.message || null
+    }))
+    return { ...chosen, candidates }
+}
+
+function fitOne ({
     raw, roll, pitch, yaw, current, earthField,
     fitType = 'offsets', fitMotor = false, yawSource = 'mag',
     maxSamples = 5000, maxIterations = 100, tolerance = 1e-9
 }) {
-    if (!(fitType in FIT_TYPES)) {
+    if (!AUTO_FIT_TYPES.includes(fitType)) {
         return failure(`Unknown fit type ${fitType}`)
     }
     if (!(yawSource in YAW_SOURCES)) {
@@ -1102,8 +1149,10 @@ export function fitCalibration ({
     const violations = rangeViolations(cal)
     return {
         ok: true,
+        fitType,
         valid: violations.length === 0,
         violations,
+        warnings: rangeWarnings(cal),
         cal,
         // bin weighted, the mean weight is 1
         rmsError: Math.sqrt(cost / indices.length),
@@ -1197,14 +1246,21 @@ function fitSelected ({
     return { cal, cost: state.cost, iterations, converged }
 }
 
+function outsideRange (name, value, range) {
+    return value > range[0] && value < range[1] ? [] : [{ name, value, range }]
+}
+
+// Valid parameters outside of PARAM_WARNING_RANGES, as rangeViolations()
+export function rangeWarnings (cal) {
+    return rangeViolations(cal).length > 0 ? [] : outsideRange('SCALE', cal.scale, PARAM_WARNING_RANGES.scale)
+}
+
 // Parameters outside of PARAM_RANGES: [{ name, value, range }] where name is
 // the param suffix (OFS_X, DIA_Y, ODI_Z, SCALE, MOT_X)
 export function rangeViolations (cal) {
     const violations = []
     const check = (name, value, range) => {
-        if (!(value > range[0] && value < range[1])) {
-            violations.push({ name, value, range })
-        }
+        violations.push(...outsideRange(name, value, range))
     }
     for (let i = 0; i < 3; i++) {
         const axis = AXES[i].toUpperCase()

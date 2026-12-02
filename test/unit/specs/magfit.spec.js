@@ -22,6 +22,7 @@ import {
     MIN_IRON_EXCITATION,
     NUM_BINS,
     rangeViolations,
+    rangeWarnings,
     removeCalibration,
     reorientField,
     rotationMatrix,
@@ -484,13 +485,14 @@ describe('fitCalibration', () => {
         return { flight, offsets }
     }
 
-    test('scale fit outside of the typical range is invalid but reported', () => {
+    test('scale fit outside of the typical range is valid with a warning', () => {
         const { flight, offsets } = shrunkFlight(0.75)
         for (const yawSource of ['att', 'mag']) {
             const result = fitCalibration({ ...flight, earthField: EARTH_FIELD, fitType: 'scale', yawSource })
             expect(result.ok).toBe(true)
-            expect(result.valid).toBe(false)
-            expect(result.violations.map(v => v.name)).toEqual(['SCALE'])
+            expect(result.valid).toBe(true)
+            expect(result.violations).toEqual([])
+            expect(result.warnings.map(w => [w.name, w.range])).toEqual([['SCALE', [0.8, 1.2]]])
             expect(Math.abs(result.cal.scale - 0.75)).toBeLessThan(1e-4)
             expectClose(result.cal.offsets, offsets, 0.05)
             // the reported error is the error of the params as written
@@ -525,6 +527,44 @@ describe('fitCalibration', () => {
         expect(result.valid).toBe(true)
         expect(Math.abs(result.cal.scale - 0.9)).toBeLessThan(1e-4)
         expectClose(result.cal.diagonals, [1, 1, 1], 1e-4)
+    })
+
+    describe('auto', () => {
+        const summary = result => result.candidates.map(c => [c.fitType, c.ok, c.valid])
+
+        const scaled = { ...identityCalibration(), offsets: [40, -30, 60], scale: 1.1 }
+
+        test('uses more parameters only when they are clearly better', () => {
+            const flight = syntheticFlight(scaled, { noise: 3 })
+            const result = fitCalibration({ ...flight, earthField: EARTH_FIELD, fitType: 'auto' })
+            expect(result.fitType).toBe('scale')
+            expect(summary(result)).toEqual([['offsets', true, true], ['scale', true, true], ['iron', true, true]])
+            const [offsets, scale, iron] = result.candidates.map(c => c.rmsError)
+            expect(scale).toBeLessThan(0.9 * offsets)
+            // iron fits as well as scale but isn't better, so scale is used
+            expect(iron).toBeGreaterThan(0.9 * scale)
+            expect(result.rmsError).toBe(scale)
+
+            const plain = syntheticFlight({ ...identityCalibration(), offsets: [40, -30, 60] }, { noise: 3 })
+            const offsetsOnly = fitCalibration({ ...plain, earthField: EARTH_FIELD, fitType: 'auto' })
+            expect(offsetsOnly.fitType).toBe('offsets')
+            expectClose(offsetsOnly.cal.offsets, [40, -30, 60], 1)
+        })
+
+        test('skips fits that are blocked or invalid', () => {
+            // level only: no iron
+            const level = syntheticFlight(scaled, { noise: 3, maxTilt: 0 })
+            const result = fitCalibration({ ...level, earthField: EARTH_FIELD, fitType: 'auto', yawSource: 'att' })
+            expect(result.fitType).toBe('scale')
+            expect(result.candidates[2].ok).toBe(false)
+            expect(result.candidates[2].message).toMatch(/to fit iron/)
+            // a scale the firmware ignores fails and iron is invalid
+            const { flight } = shrunkFlight(0.6)
+            const shrunk = fitCalibration({ ...flight, earthField: EARTH_FIELD, fitType: 'auto' })
+            expect(summary(shrunk)).toEqual([['offsets', true, true], ['scale', false, false], ['iron', true, false]])
+            expect(shrunk.fitType).toBe('offsets')
+            expect(shrunk.valid).toBe(true)
+        })
     })
 })
 
@@ -662,13 +702,28 @@ describe('rangeViolations', () => {
             offsets: [1600, 0, -1501],
             diagonals: [1, 0.7, 1],
             offDiagonals: [0, 0, 0.25],
-            scale: 1.3,
+            scale: 1.6,
             motor: [0, 1200, 0]
         }
         expect(rangeViolations(cal).map(w => w.name)).toEqual(['OFS_X', 'DIA_Y', 'OFS_Z', 'ODI_Z', 'SCALE', 'MOT_Y'])
         expect(rangeViolations({ ...identityCalibration(), scale: NaN }).map(w => w.name)).toEqual(['SCALE'])
         // the limits themselves are out of range, like WebTools
-        expect(rangeViolations({ ...identityCalibration(), scale: 0.8 }).map(w => w.name)).toEqual(['SCALE'])
+        expect(rangeViolations({ ...identityCalibration(), diagonals: [1, 1, 1.2] }).map(w => w.name))
+            .toEqual(['DIA_Z'])
+        // SCALE is valid where the firmware applies it
+        expect(rangeViolations({ ...identityCalibration(), scale: 1.3 })).toEqual([])
+        expect(rangeViolations({ ...identityCalibration(), scale: 0.67 })).toEqual([])
+        expect(rangeViolations({ ...identityCalibration(), scale: 0.66 }).map(w => w.name)).toEqual(['SCALE'])
+    })
+
+    test('warns about a large scale correction of a valid fit', () => {
+        expect(rangeWarnings({ ...identityCalibration(), scale: 1.216 })).toEqual([
+            { name: 'SCALE', value: 1.216, range: [0.8, 1.2] }
+        ])
+        expect(rangeWarnings({ ...identityCalibration(), scale: 0.8 }).map(w => w.name)).toEqual(['SCALE'])
+        expect(rangeWarnings({ ...identityCalibration(), scale: 1.19 })).toEqual([])
+        // an invalid fit is not used, so no warning
+        expect(rangeWarnings({ ...identityCalibration(), scale: 1.3, offsets: [2000, 0, 0] })).toEqual([])
     })
 })
 

@@ -201,13 +201,15 @@ weighted by orientation">
                   </tr>
                   <tr>
                     <td>Fit</td>
-                    <td v-for="index in fittedIndices" :key="'type' + index">{{ fitDescription(fits[index]) }}</td>
+                    <td v-for="index in fittedIndices" :key="'type' + index" :title="fitTitle(fits[index])">
+                      {{ fitDescription(fits[index]) }}
+                    </td>
                   </tr>
                   <tr v-for="row in paramRows" :key="row.key">
                     <td>{{ row.key }}</td>
                     <td v-for="index in fittedIndices" :key="row.key + index"
                         :class="{ 'out-of-range': outOfRange(index, row.key) }"
-                        :title="outOfRange(index, row.key) ? 'Outside typical range' : ''">
+                        :title="rangeTitle(index, row.key)">
                       {{ row.value(fits[index].cal).toFixed(row.digits) }}
                     </td>
                   </tr>
@@ -256,10 +258,12 @@ import { baseWidget } from './baseWidget'
 import { earthFieldNED } from '../../mavextra/earthfield'
 import { saveAs } from 'file-saver'
 import {
+    AUTO_FIT_IMPROVEMENT,
     FIT_TYPES,
     INTERNAL_ORIENTATION_COST_RATIO,
     MOT_COMP_CURRENT,
     ORIENTATION_COST_RATIO,
+    PARAM_RANGES,
     YAW_SOURCES,
     applyCalibration,
     assessCurrent,
@@ -342,7 +346,7 @@ export default {
             fitTypes: FIT_TYPES,
             yawSources: YAW_SOURCES,
             paramRows: PARAM_ROWS,
-            fitType: 'offsets',
+            fitType: 'auto',
             fitMotor: false,
             useSuggestedOrientation: true,
             yawSource: 'mag',
@@ -383,7 +387,7 @@ export default {
         paramsFile () {
             // params file content for the valid fits and the warnings to confirm before saving
             const lines = []
-            const warnings = this.validIndices.flatMap(index => this.convergenceWarning(index) || [])
+            const warnings = [...this.fitWarnings]
             for (const index of this.validIndices) {
                 const suggestion = this.orientationSuggestion(index)
                 if (suggestion !== null && this.fits[index].rotation !== suggestion) {
@@ -879,7 +883,8 @@ export default {
             // use $set so Vue detects the array index change (reactivity)
             this.$set(this.fits, instance, Object.freeze({
                 ...result,
-                fitType: this.fitType,
+                fitType: result.fitType || this.fitType,
+                autoFit: this.fitType === 'auto',
                 fitMotor: this.fitMotor,
                 yawSource: this.yawSource,
                 rotation
@@ -1121,8 +1126,26 @@ export default {
             return `Compass ${index + 1}: fit stopped after ${fit.iterations} passes without ` +
                 'converging, the log may not have enough attitude variation to determine this calibration'
         },
+        rangeWarnings (index) {
+            return (this.fits[index].warnings || []).map(warning =>
+                `Compass ${index + 1}: ${this.fullParamName(warning.name, index + 1)} ${warning.value.toFixed(3)} ` +
+                `is outside the usual ${warning.range[0]} to ${warning.range[1]} (the firmware applies ` +
+                `${PARAM_RANGES.scale[0].toFixed(3)} to ${PARAM_RANGES.scale[1]}), a large correction: check the ` +
+                'location (earth field) and for iron near the compass')
+        },
+        fitTitle (fit) {
+            // what an auto fit tried
+            if (!fit.candidates) {
+                return ''
+            }
+            return 'Auto fit tried:\n' + fit.candidates.map(candidate => `${FIT_TYPES[candidate.fitType]}: ` +
+                (!candidate.ok
+                    ? candidate.message
+                    : `${candidate.rmsError.toFixed(1)} mGauss${candidate.valid ? '' : ' (invalid)'}`)).join('\n') +
+                `\nA fit with more parameters is used if valid and over ${AUTO_FIT_IMPROVEMENT * 100}% better.`
+        },
         fitDescription (fit) {
-            let description = FIT_TYPES[fit.fitType]
+            let description = FIT_TYPES[fit.fitType] + (fit.autoFit ? ' (auto)' : '')
             if (fit.fitMotor) {
                 description += ' + motor'
             }
@@ -1152,7 +1175,15 @@ export default {
             return `${format(comparison.before)} → ${format(comparison.after)}`
         },
         outOfRange (index, key) {
-            return (this.fits[index]?.violations || []).some(violation => violation.name === key)
+            const fit = this.fits[index]
+            return [...(fit?.violations || []), ...(fit?.warnings || [])].some(violation => violation.name === key)
+        },
+        rangeTitle (index, key) {
+            const fit = this.fits[index]
+            if ((fit?.violations || []).some(violation => violation.name === key)) {
+                return 'Outside the valid range'
+            }
+            return this.outOfRange(index, key) ? 'Outside the usual range' : ''
         },
         headingDiffExpression (compass0, compass1) {
             // build an angle_diff() expression comparing the headings of two compasses
@@ -1460,7 +1491,8 @@ export default {
             })
         },
         fitWarnings () {
-            return this.validIndices.map(index => this.convergenceWarning(index)).filter(warning => warning)
+            return this.validIndices.flatMap(index => [this.convergenceWarning(index) || [], this.rangeWarnings(index)])
+                .flat()
         },
         residualPlot () {
             // per-sample field error of the existing and new calibration, bucket averaged
